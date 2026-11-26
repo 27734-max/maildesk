@@ -1,0 +1,11 @@
+.venv/
+data/
+data-*/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+tests/screenshots/
+tests/uiauto/
+*.log
+.DS_Store
