@@ -1,8 +1,11 @@
 # MailDesk · 邮枢
 
-一个运行在本机的多账户邮件客户端。把 Gmail、Outlook、QQ、163、126、iCloud 或任意 IMAP 邮箱放进同一个窗口，直接阅读、搜索、回复和发送附件。
+一个 **Windows 桌面邮件应用**。把 Gmail、Outlook、QQ、163、126、iCloud 或任意 IMAP 邮箱放进同一个窗口，直接阅读、搜索、回复和发送附件。
 
 邮件通过 IMAP / SMTP 由这台电脑直接连接邮箱服务商，**不经过任何中转服务器**。账户凭据、邮件缓存和 OAuth 令牌只保存在本机。
+
+- 私有仓库：<https://github.com/27734-max/maildesk>
+- 下载构建：<https://github.com/27734-max/maildesk/releases>
 
 ![统一收件箱与阅读界面](docs/screenshot-unified.png)
 
@@ -10,49 +13,78 @@
 
 ## 功能
 
+- **原生桌面窗口**：独立应用窗口，不使用批处理文件，也不需要手动打开浏览器。
 - **统一收件箱**：汇总所有邮箱的 INBOX，也可以随时切回单个账户。
+- **连接状态提示**：每个邮箱旁有绿/红状态点；点击账户状态卡片可立即重新检测 IMAP / SMTP 连接。
 - **多账户**：Gmail、QQ、163、126、Outlook、iCloud、自定义 IMAP/SMTP，无账户数量上限。
 - **收信与读信**：文件夹同步、邮件正文、内嵌图片、附件、已读/未读、星标、本机搜索。
 - **回复与发信**：正确的 `In-Reply-To` / `References` 线程头、抄送/密送、多附件、附件总数限制 20 MB。
 - **隐私保护**：远程图片默认不加载；HTML 邮件在禁用脚本的沙箱 iframe 中展示。
 - **本地加密**：凭据经 Fernet 加密，Windows 上密钥再由 DPAPI 绑定当前用户。
-- **单机服务**：HTTP 服务只监听 `127.0.0.1`，并校验随机会话令牌与 Host。
+- **单机服务**：内置 HTTP 服务只监听 `127.0.0.1`，并校验随机会话令牌与 Host。
 
 ## 快速开始
 
-### 双击启动
+### 直接运行应用
 
-双击 **`启动MailDesk.bat`**。
+双击 **`MailDesk.exe`**。这是一个原生窗口应用，不需要安装 Python，也不会弹出批处理控制台。
 
-首次运行会自动创建 `.venv` 并安装依赖，之后双击即可启动。程序会在本机 `127.0.0.1:8765` 启动服务，并尝试用 Microsoft Edge 的「应用窗口」模式打开界面；没有 Edge 时会回退到 Chrome 或默认浏览器。
+也可以从 [Releases](https://github.com/27734-max/maildesk/releases) 下载最新构建。
 
-也可以使用 `start.bat`（同一入口）。
+系统要求：
+
+- Windows 10 / 11（64 位）
+- Microsoft Edge WebView2 Runtime（Windows 11 和较新的 Windows 10 通常已自带）
+
+![欢迎页](docs/screenshot-onboarding.png)
+
+第一次打开会显示欢迎页，点击「连接我的邮箱」即可添加账户。关闭应用窗口会同时停止本机的邮件服务。
+
+### 账户会保留
+
+- 账户、OAuth 令牌、文件夹、邮件缓存都保存在 `%LOCALAPPDATA%\MailDesk`。
+- **更新或重新构建 `MailDesk.exe` 不会清空账户数据。**
+- 如果你之前在源码目录的 `data/` 中使用过旧版本，1.1 首次启动会自动把它复制到新的数据目录；旧目录保持不变。
+- 从旧版本升级后如果发现账户不在，请不要重复添加，先确认数据目录或联系我们。
 
 添加邮箱时的界面：
 
 ![添加账户](docs/screenshot-add-account.png)
 
-手机窄屏也可以阅读和回复：
+窄窗口下同样可以阅读和回复：
 
-<img src="docs/screenshot-mobile.png" alt="手机界面" width="330">
+<img src="docs/screenshot-mobile.png" alt="窄窗口界面" width="330">
 
-### 命令行启动
+### 从源码运行
 
 ```powershell
 # 在克隆后的仓库根目录运行
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe run.py
+.\.venv\Scripts\python.exe desktop.py
 ```
 
-常用选项：
+`desktop.py` 会启动本机后端并创建 WebView2 原生窗口。关闭窗口即退出。
+
+浏览器调试模式仍然保留：
 
 ```powershell
-.\.venv\Scripts\python.exe run.py --no-browser     # 只启动服务
-.\.venv\Scripts\python.exe run.py --no-window      # 用默认浏览器而不是应用窗口
-.\.venv\Scripts\python.exe run.py --port 8877      # 更换端口（需同步修改 OAuth 回调地址）
+.\.venv\Scripts\python.exe run.py --no-window
 ```
 
-关闭启动窗口即停止服务。任务栏中已打开的页面在服务停止后会显示连接失败，重新启动即可。
+### 构建 Windows 应用
+
+```powershell
+# 需要 Python 3.11+，会自动创建 .buildvenv
+.\build.ps1
+```
+
+构建产物：
+
+- `dist\MailDesk.exe`
+- 根目录下的 `MailDesk.exe`（便于直接双击）
+
+构建使用 PyInstaller，界面由 pywebview + WebView2 渲染。构建脚本不会修改 `%LOCALAPPDATA%\MailDesk` 中的账户数据。
 
 ## 接入邮箱
 
@@ -151,6 +183,21 @@ Microsoft 已经停用 IMAP/SMTP 的基本身份验证，**必须通过 OAuth �
 - 搜索范围是本机已同步的邮件，不会对服务器全量检索。切换到某个文件夹首次打开时会自动同步最近邮件；列表底部的「同步更多历史邮件」可以继续拉取更早的内容。
 - 附件下载和不含外部资源的 HTML 正文可以离线查看；远程图片默认被拦截。
 
+### 连接状态
+
+每个账户旁的小圆点反映最后一次连接结果：
+
+| 指示 | 状态 | 含义 |
+| --- | --- | --- |
+| 绿点 | 连接正常 | 最近一次同步或连接测试成功 |
+| 红点 | 连接异常 | 授权失效、网络失败或 IMAP / SMTP 拒绝连接 |
+| 灰点 | 尚未验证 | 还没有完成首次同步或检测 |
+
+- 鼠标悬停圆点可以查看具体状态。
+- 单个账户左侧栏的「连接正常 / 连接异常」胶囊按钮可以点击，立即重新测试 IMAP 与 SMTP。
+- 统一收件箱底部的状态卡片会汇总所有账户，点击「检测」可逐个测试全部邮箱。
+- 每次同步成功后状态会变绿，同步失败会变红并显示错误原因。
+
 ### 键盘快捷键
 
 | 快捷键 | 动作 |
@@ -166,21 +213,25 @@ Microsoft 已经停用 IMAP/SMTP 的基本身份验证，**必须通过 OAuth �
 ## 隐私与数据
 
 - **没有 MailDesk 云端服务**：程序只访问你配置的 IMAP / SMTP / OAuth 地址。
-- **本机回环**：HTTP 服务绑定 `127.0.0.1`，拒绝非本机 Host，并校验页面注入的随机会话令牌。
-- **加密存储**：凭据通过 Fernet 加密；Windows 下密钥文件由 DPAPI 封装，绑定当前 Windows 用户。复制 `data` 文件夹到另一台电脑或另一 Windows 用户下，保存的密码将无法解密（需要重新添加账户）。
+- **本机回环**：内置 HTTP 服务绑定 `127.0.0.1`，拒绝非本机 Host，并校验页面注入的随机会话令牌。
+- **加密存储**：凭据通过 Fernet 加密；Windows 下密钥文件由 DPAPI 封装，绑定当前 Windows 用户。复制数据目录到另一台电脑或另一 Windows 用户下，保存的密码将无法解密（需要重新添加账户）。
 - **沙箱阅读**：HTML 邮件在 `sandbox` iframe 中展示，禁用脚本；远程图片默认拦截，防止跟踪像素。
-- **删除账户**：会删除该账户在 `data/` 下的本地缓存与凭据，但不会删除服务商服务器上的邮件。
+- **删除账户**：会删除该账户在本机的缓存与凭据，但不会删除服务商服务器上的邮件。
 - **无遥测**：没有统计、广告或崩溃上报 SDK。
 
-数据目录默认为项目下的 `data/`：
+数据目录默认为 `%LOCALAPPDATA%\MailDesk`：
 
 | 路径 | 内容 |
 | --- | --- |
-| `data/maildesk.db` | 账户、文件夹、邮件索引和正文缓存 |
-| `data/key.bin` | DPAPI 保护的本地加密密钥 |
-| `data/raw/<account>/` | 已打开的原始 `.eml` 缓存，可能包含附件 |
+| `maildesk.db` | 账户、文件夹、邮件索引和正文缓存 |
+| `key.bin` | DPAPI 保护的本地加密密钥 |
+| `raw/<account>/` | 已打开的原始 `.eml` 缓存，可能包含附件 |
+| `maildesk.log` | 桌面端启动与错误日志 |
+| `webview/` | WebView2 本地存储 |
 
-备份时复制整个 `data/` 目录即可；恢复时必须在同一个 Windows 用户下运行。
+可以通过环境变量 `MAILDESK_DATA_DIR` 指定其他目录（适合便携使用）。备份时复制整个数据目录即可；恢复时必须在同一个 Windows 用户下运行。
+
+MailDesk 在首次使用新版数据目录时，会检查源码目录或 exe 同级的旧 `data/`，并把已有账户数据库、加密密钥和邮件缓存**复制**过去，不会移动或删除旧数据。
 
 > 本地客户端不能防御已经控制你 Windows 账户或设备的攻击者。建议为邮箱开启两步验证，优先使用可单独撤销的应用专用密码 / 授权码。
 
@@ -201,17 +252,18 @@ Microsoft 已经停用 IMAP/SMTP 的基本身份验证，**必须通过 OAuth �
 **发件后「已发送」里没有 / 有两封**
 ：默认依赖服务商自动保存。如果服务商不自动保存，请在账户设置中开启「发送后保存副本」；如果已经自动保存又开启，会出现重复副本。
 
-**OAuth 授权完成后窗口仍停留**
-：回到 MailDesk 的添加账户窗口，界面会自动轮询并继续；若已关闭添加窗口，刷新主页面，账户通常已经创建成功。
+**OAuth 授权完成后浏览器页面仍停留**
+：桌面端会在系统浏览器中打开授权页。授权成功后浏览器可能停留在提示页，可以关闭它；MailDesk 的添加账户窗口会自动轮询并继续。若添加窗口已关闭，重新打开应用，账户通常已经创建成功。
 
-**页面显示「会话令牌无效」**
-：服务重启后旧页面里的令牌失效，刷新页面即可。
+**提示「会话令牌无效」**
+：应用重启后，旧窗口中的令牌会失效。关闭并重新打开 MailDesk 即可。
 
 **修改端口后 OAuth 失败**
 ：Google / Microsoft 的回调地址会跟着端口变化。必须同步更新 OAuth 客户端中登记的重定向 URI，并保持添加账户窗口显示的地址完全一致。
 
 ## 技术栈与开发
 
+- 桌面外壳：pywebview 6 + Microsoft Edge WebView2，PyInstaller 打包为 `MailDesk.exe`。
 - 后端：Python 3.11+、FastAPI、Uvicorn、imapclient、smtplib、nh3、cryptography、SQLite。
 - 前端：原生 HTML / CSS / JavaScript，无前端构建步骤。
 - 测试：pytest（协议解析、API、安全、OAuth 状态流）。
@@ -220,15 +272,22 @@ Microsoft 已经停用 IMAP/SMTP 的基本身份验证，**必须通过 OAuth �
 # 运行测试
 .\.venv\Scripts\python.exe -m pytest
 
+# 桌面端开发运行
+.\.venv\Scripts\python.exe desktop.py
+
 # 使用演示数据做界面预览（独立 data-demo 目录）
 $env:MAILDESK_DATA_DIR = (Join-Path $PWD "data-demo")
 .\.venv\Scripts\python.exe scripts\seed_demo.py
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8765 --no-access-log
+.\.venv\Scripts\python.exe desktop.py
 ```
 
 项目结构：
 
 ```
+desktop.py           原生桌面窗口入口（WebView2）
+MailDesk.spec        PyInstaller 打包配置
+build.ps1            一键构建 MailDesk.exe
+assets/              应用图标与 Windows 版本信息
 app/
   main.py            FastAPI 路由、会话令牌与安全中间件
   db.py              SQLite schema 与数据访问
@@ -241,15 +300,16 @@ app/
     parser.py        MIME / HTML 解析、附件、HTML 消毒
     oauth.py         Google / Microsoft OAuth
     service.py       账户、同步、阅读、发送的业务层
-  static/            单页界面
-run.py               本地服务 + 应用窗口启动器
+  static/            单页界面（深绿 + 冷灰 + 珊瑚/蓝色辅助色）
+run.py               浏览器调试启动器（开发用）
 scripts/seed_demo.py 界面演示数据（开发用）
 tests/               pytest
 ```
 
 ## 已知限制
 
-- 这是本机桌面风格应用，不是托管服务；关闭启动窗口后服务停止。
+- 这是本机桌面应用，不是托管服务；关闭应用窗口后服务停止。
+- 应用未做代码签名，Windows SmartScreen 可能首次提示「未知发布者」。
 - 未做系统托盘、未读桌面通知、日历、联系人和邮件规则。
 - 统一收件箱只汇总各账户的 INBOX，不合并已发送、归档等文件夹。
 - 搜索仅覆盖本机缓存，不做服务端全量搜索。

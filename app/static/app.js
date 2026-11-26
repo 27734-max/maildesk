@@ -13,7 +13,9 @@
     oauth: {},
     version: APP_VERSION,
     dataDir: '',
+    desktop: false,
     unreadTotal: 0,
+    statusChecking: false,
     selectedAccountId: null,
     folders: [],
     folder: 'INBOX',
@@ -51,14 +53,14 @@
   const FOLDER_ORDER = ['inbox', 'flagged', 'drafts', 'sent', 'archive', 'all', 'junk', 'trash'];
   const UNIFIED_ID = '__unified__';
   const AVATAR_PALETTES = [
-    ['#e6efe8', '#386d59'],
-    ['#f4e8df', '#9a583c'],
-    ['#e7ecf4', '#446788'],
-    ['#f0e9f3', '#77568b'],
-    ['#f4eede', '#8a6a2f'],
-    ['#e5eef0', '#3c6b73'],
-    ['#f4e6e9', '#975267'],
-    ['#e9efe1', '#5f753f'],
+    ['#e2f1ea', '#2f6b58'],
+    ['#faeae5', '#9a5441'],
+    ['#e8eef8', '#46648e'],
+    ['#efeaf8', '#6b5797'],
+    ['#eaf0f2', '#506c76'],
+    ['#e4f0f2', '#346975'],
+    ['#f5e9ee', '#92536a'],
+    ['#e8f0e3', '#597243'],
   ];
 
   class ApiError extends Error {
@@ -144,6 +146,54 @@
     return state.accounts.reduce((sum, account) => sum + Number(account.inbox_unread || 0), 0);
   }
 
+  function connectionState(account) {
+    if (!account) {
+      return { key: 'unknown', label: '尚未验证', detail: '邮箱连接状态未知。' };
+    }
+    if (account.connection_status) {
+      return {
+        key: account.connection_status,
+        label: account.connection_label || (account.connection_status === 'online' ? '连接正常' : account.connection_status === 'error' ? '连接异常' : '尚未验证'),
+        detail: account.connection_detail || account.sync_error || '',
+      };
+    }
+    if (account.sync_error) {
+      return { key: 'error', label: '连接异常', detail: account.sync_error };
+    }
+    if (account.last_sync_at) {
+      return { key: 'online', label: '连接正常', detail: '凭据有效，可正常收发邮件。' };
+    }
+    return { key: 'unknown', label: '尚未验证', detail: '添加后还没有完成首次同步，点击可检测连接。' };
+  }
+
+  function updateAccountConnection(accountId, { error = null, account = null } = {}) {
+    const index = state.accounts.findIndex((item) => item.id === accountId);
+    if (index < 0) return;
+    if (account) {
+      state.accounts[index] = { ...state.accounts[index], ...account };
+      return;
+    }
+    const current = state.accounts[index];
+    if (error) {
+      state.accounts[index] = {
+        ...current,
+        sync_error: error.message || String(error),
+        connection_status: 'error',
+        connection_label: '连接异常',
+        connection_detail: error.message || String(error),
+      };
+    } else {
+      state.accounts[index] = {
+        ...current,
+        sync_error: null,
+        last_sync_at: new Date().toISOString(),
+        connection_status: 'online',
+        connection_label: '连接正常',
+        connection_detail: '凭据有效，可正常收发邮件。',
+      };
+    }
+  }
+
   function providerByKey(key) {
     return state.providers.find((provider) => provider.key === key) || {
       key: key || 'custom', label: key || '邮箱', short: 'MAIL', color: '#0e6b5b',
@@ -193,7 +243,7 @@
       return new Intl.DateTimeFormat('zh-CN', {
         year: 'numeric', month: 'long', day: 'numeric', weekday: 'short',
         hour: '2-digit', minute: '2-digit', hour12: false,
-      }).format(date);
+      }).format(date).replace(/(日)(周)/, '$1 $2');
     } catch {
       return date.toLocaleString('zh-CN');
     }
@@ -423,6 +473,7 @@
     state.oauth = data.oauth || {};
     state.version = data.version || state.version;
     state.dataDir = data.data_dir || '';
+    state.desktop = Boolean(data.desktop);
     state.unreadTotal = Number(data.unread_total || 0);
     renderRail();
     updateDocumentTitle();
@@ -598,13 +649,15 @@
     ` + state.accounts.map((account) => {
       const active = account.id === state.selectedAccountId;
       const unread = Number(account.inbox_unread || 0);
+      const connection = connectionState(account);
       return `
         <button class="rail-account ${active ? 'active' : ''}" type="button"
           data-action="select-account" data-id="${esc(account.id)}"
-          title="${esc(account.display_name)} · ${esc(account.email)}"
-          aria-label="${esc(account.email)}" aria-current="${active ? 'true' : 'false'}">
+          title="${esc(account.display_name)} · ${esc(connection.label)}\n${esc(account.email)}"
+          aria-label="${esc(account.email)}，${esc(connection.label)}" aria-current="${active ? 'true' : 'false'}">
           <span class="rail-avatar" style="--avatar:${safeColor(account.color)}">${esc(initials(account.display_name || account.email))}</span>
           ${unread ? `<span class="rail-unread">${unread > 99 ? '99+' : unread}</span>` : ''}
+          <span class="rail-status-dot status-${connection.key}" title="${esc(connection.label)}" aria-hidden="true"></span>
         </button>`;
     }).join('');
     const add = $('#railAdd');
@@ -630,6 +683,7 @@
       return;
     }
     const provider = providerByKey(account.provider);
+    const connection = connectionState(account);
     const visible = state.folders.filter((folder) => folder.selectable !== false);
     const primary = visible.filter((folder) => ['inbox', 'flagged', 'drafts', 'sent', 'archive'].includes(folder.special_use)).sort(folderSort);
     const more = visible.filter((folder) => ['junk', 'trash', 'all'].includes(folder.special_use)).sort(folderSort);
@@ -649,14 +703,16 @@
 
     const syncError = account.sync_error;
     const syncCard = syncError
-      ? `<div class="sync-card error" title="${esc(syncError)}">
-           ${icon('wifi-off')}
-           <div><strong>同步需要处理</strong>${esc(syncError.length > 64 ? syncError.slice(0, 64) + '…' : syncError)}</div>
-         </div>`
-      : `<div class="sync-card">
+      ? `<button class="sync-card status-card error" type="button" data-action="check-account-status" data-id="${esc(account.id)}" title="${esc(syncError)} · 点击重新检测">
+           <span class="connection-dot status-error"></span>
+           <div><strong>连接异常</strong>${esc(syncError.length > 62 ? syncError.slice(0, 62) + '…' : syncError)}</div>
+           <span class="check-action">检测</span>
+         </button>`
+      : `<button class="sync-card status-card status-${connection.key}" type="button" data-action="check-account-status" data-id="${esc(account.id)}" title="${esc(connection.detail)} · 点击检测连接">
            ${icon('shield')}
            <div><strong>本地缓存已加密</strong>${esc(relativeSync(account.last_sync_at))}${provider.key === 'outlook' ? ' · OAuth' : ''}</div>
-         </div>`;
+           <span class="check-action">检测</span>
+         </button>`;
 
     container.innerHTML = `
       <div class="account-head">
@@ -665,6 +721,12 @@
           <div class="account-title">
             <div class="account-name" title="${esc(account.display_name)}">${esc(account.display_name)}</div>
             <div class="account-email" title="${esc(account.email)}">${esc(account.email)}</div>
+            <button class="connection-pill status-${connection.key}" type="button"
+              data-action="check-account-status" data-id="${esc(account.id)}"
+              title="${esc(connection.detail)}">
+              <span class="connection-dot"></span>${esc(connection.label)}
+              <span class="connection-refresh">${icon('refresh')}</span>
+            </button>
           </div>
           <div class="account-head-actions">
             <button class="icon-button" type="button" data-action="refresh-folders" title="重新读取文件夹" aria-label="重新读取文件夹">
@@ -701,26 +763,39 @@
 
   function renderUnifiedSidebar(container) {
     const unread = unifiedUnread();
-    const failedAccounts = state.accounts.filter((account) => account.sync_error);
-    const syncCard = failedAccounts.length
-      ? `<div class="sync-card error" title="${esc(failedAccounts[0].sync_error || '')}">
-           ${icon('wifi-off')}
-           <div><strong>${failedAccounts.length} 个邮箱同步异常</strong>${esc((failedAccounts[0].sync_error || '').slice(0, 56))}${(failedAccounts[0].sync_error || '').length > 56 ? '…' : ''}</div>
-         </div>`
-      : `<div class="sync-card">
-           ${icon('shield')}
-           <div><strong>统一收件箱</strong>只汇总各账户 INBOX 的已同步邮件</div>
-         </div>`;
-    const accountRows = state.accounts.map((account) => `
+    const failedAccounts = state.accounts.filter((account) => connectionState(account).key === 'error');
+    const onlineAccounts = state.accounts.filter((account) => connectionState(account).key === 'online');
+    const unknownAccounts = state.accounts.filter((account) => connectionState(account).key === 'unknown');
+    const overallStatus = failedAccounts.length ? 'error' : unknownAccounts.length ? 'unknown' : 'online';
+    const statusSummary = failedAccounts.length
+      ? `${failedAccounts.length} 个邮箱连接异常`
+      : unknownAccounts.length
+        ? `${unknownAccounts.length} 个邮箱尚未验证`
+        : `${onlineAccounts.length} 个邮箱连接正常`;
+    const statusDetail = failedAccounts.length
+      ? failedAccounts[0].sync_error || connectionState(failedAccounts[0]).detail
+      : '点击检测所有邮箱的 IMAP / SMTP 连接';
+    const syncCard = `
+      <button class="sync-card status-card status-summary status-${overallStatus}" type="button"
+        data-action="check-all-statuses" title="${esc(statusDetail)}">
+        <span class="connection-dot status-${overallStatus}"></span>
+        <div><strong>${esc(statusSummary)}</strong>${esc(statusDetail.length > 58 ? statusDetail.slice(0, 58) + '…' : statusDetail)}</div>
+        <span class="check-action">检测</span>
+      </button>`;
+    const accountRows = state.accounts.map((account) => {
+      const connection = connectionState(account);
+      return `
       <button class="unified-account-row" type="button" data-action="select-account" data-id="${esc(account.id)}"
-        title="${esc(account.email)}">
+        title="${esc(account.email)} · ${esc(connection.label)}">
         <span class="unified-account-avatar" style="background:${safeColor(account.color)}">${esc(initials(account.display_name || account.email))}</span>
         <span class="unified-account-info">
           <strong>${esc(account.display_name)}</strong>
           <span>${esc(account.email)}</span>
         </span>
+        <span class="connection-dot status-${connection.key}" title="${esc(connection.label)}"></span>
         ${Number(account.inbox_unread || 0) ? `<span class="unified-account-count">${Number(account.inbox_unread) > 99 ? '99+' : Number(account.inbox_unread)}</span>` : icon('chevron-right', 'unified-row-arrow')}
-      </button>`).join('');
+      </button>`;
+    }).join('');
     container.innerHTML = `
       <div class="account-head">
         <div class="account-kicker"><span class="dot"></span>ALL MAILBOXES</div>
@@ -775,6 +850,80 @@
     } catch (error) {
       if (epoch !== state.accountEpoch) return;
       toast(error.message, 'error', error.hint);
+    }
+  }
+
+  async function checkAccountStatus(accountId, button) {
+    if (state.statusChecking) return;
+    state.statusChecking = true;
+    if (button) {
+      button.disabled = true;
+      button.classList.add('is-checking');
+    }
+    try {
+      const result = await api(`/api/accounts/${encodeURIComponent(accountId)}/test`, { method: 'POST' });
+      if (result.account) updateAccountConnection(accountId, { account: result.account });
+      else updateAccountConnection(accountId);
+      renderRail();
+      renderSidebar({ preserveScroll: true });
+      const account = accountById(accountId);
+      toast(`${account ? account.email : '邮箱'} 连接正常`, 'success');
+    } catch (error) {
+      updateAccountConnection(accountId, { error });
+      renderRail();
+      renderSidebar({ preserveScroll: true });
+      toast(error.message || '连接检测失败', 'error', error.hint || '');
+    } finally {
+      state.statusChecking = false;
+      if (button) {
+        button.disabled = false;
+        button.classList.remove('is-checking');
+      }
+    }
+  }
+
+  async function checkAllStatuses(button) {
+    if (state.statusChecking || !state.accounts.length) return;
+    state.statusChecking = true;
+    if (button) {
+      button.disabled = true;
+      button.classList.add('is-checking');
+      const action = button.querySelector('.check-action');
+      if (action) action.textContent = '检测中…';
+    }
+    let failures = 0;
+    let latestError = null;
+    try {
+      for (const account of [...state.accounts]) {
+        try {
+          const result = await api(`/api/accounts/${encodeURIComponent(account.id)}/test`, { method: 'POST' });
+          if (result.account) updateAccountConnection(account.id, { account: result.account });
+          else updateAccountConnection(account.id);
+        } catch (error) {
+          failures += 1;
+          latestError = latestError || error;
+          updateAccountConnection(account.id, { error });
+        }
+      }
+      renderRail();
+      renderSidebar({ preserveScroll: true });
+      if (failures) {
+        toast(
+          `${state.accounts.length - failures}/${state.accounts.length} 个邮箱连接正常`,
+          'warn',
+          latestError ? `${latestError.message}${latestError.hint ? ' · ' + latestError.hint : ''}` : '',
+        );
+      } else {
+        toast('所有邮箱连接正常', 'success');
+      }
+    } finally {
+      state.statusChecking = false;
+      if (button && button.isConnected) {
+        button.disabled = false;
+        button.classList.remove('is-checking');
+        const action = button.querySelector('.check-action');
+        if (action) action.textContent = '检测';
+      }
     }
   }
 
@@ -1358,7 +1507,7 @@
            <button type="button" data-action="load-remote" data-id="${esc(detail.id)}">显示图片</button>
          </div>`
       : (detail.remote_images && allowRemote
-        ? `<div class="remote-banner" style="background:#f4f8f3;border-color:#dce8dc;color:#607667">
+        ? `<div class="remote-banner remote-banner-ok">
              ${icon('image')}<span class="banner-text">外部图片已加载。</span>
              <button type="button" data-action="hide-remote" data-id="${esc(detail.id)}">再次阻止</button>
            </div>` : '');
@@ -1678,6 +1827,9 @@
       if (state.selectedAccountId !== accountId) return;
       account.last_sync_at = new Date().toISOString();
       account.sync_error = null;
+      account.connection_status = 'online';
+      account.connection_label = '连接正常';
+      account.connection_detail = '凭据有效，可正常收发邮件。';
       if (!options.silent) {
         if (result.added > 0) toast(`同步完成，收到 ${result.added} 封新邮件`, 'success');
         else toast('已经是最新邮件', 'success');
@@ -1696,6 +1848,9 @@
       if (error.code === 'sync_in_progress') return;
       if (!options.silent) toast(error.message, 'error', error.hint);
       account.sync_error = error.message;
+      account.connection_status = 'error';
+      account.connection_label = '连接异常';
+      account.connection_detail = error.message;
       state.autoSynced.delete(`${accountId}:${folder}`);
       if (options.afterEmpty) {
         state.listLoading = false;
@@ -2114,8 +2269,8 @@
         <div class="oauth-waiting">
           <span class="spinner"></span>
           <div>
-            已打开 ${provider.oauth_provider === 'google' ? 'Google' : 'Microsoft'} 授权窗口。请在浏览器中登录并同意邮件权限，完成后此窗口会自动进入下一步。
-            <div style="margin-top:6px"><a href="${esc(waiting.authUrl)}" target="_blank" rel="noopener">没有看到授权窗口？点此重新打开</a></div>
+            ${state.desktop ? '已在系统浏览器打开' : '已打开'} ${provider.oauth_provider === 'google' ? 'Google' : 'Microsoft'} 授权页面。请在浏览器中登录并同意邮件权限，完成后这里会自动进入下一步。
+            <div style="margin-top:6px"><a href="${esc(waiting.authUrl)}" target="_blank" rel="noopener">没有看到授权页面？点此重新打开</a></div>
           </div>
         </div>`;
     }
@@ -2471,16 +2626,18 @@
     const draft = addState.draft;
     addState.error = null;
     let popup = null;
-    try {
-      popup = window.open('', 'maildesk-oauth', 'popup=yes,width=590,height=760');
-    } catch {
-      popup = null;
-    }
-    if (popup && popup.document) {
+    if (!state.desktop) {
       try {
-        popup.document.title = '正在打开授权…';
-        popup.document.body.innerHTML = '<div style="font-family:Segoe UI,Microsoft YaHei UI,sans-serif;display:grid;place-items:center;height:80vh;color:#55665c;font-size:14px">正在打开授权窗口…</div>';
-      } catch { /* ignore */ }
+        popup = window.open('', 'maildesk-oauth', 'popup=yes,width=590,height=760');
+      } catch {
+        popup = null;
+      }
+      if (popup && popup.document) {
+        try {
+          popup.document.title = '正在打开授权…';
+          popup.document.body.innerHTML = '<div style="font-family:Segoe UI,Microsoft YaHei UI,sans-serif;display:grid;place-items:center;height:80vh;color:#55665c;font-size:14px">正在打开授权窗口…</div>';
+        } catch { /* ignore */ }
+      }
     }
     setAddLoading(true);
     try {
@@ -2493,7 +2650,10 @@
           save_sent: Boolean(draft.save_sent),
         },
       });
-      if (!popup || popup.closed) {
+      if (state.desktop) {
+        // The desktop shell opens new windows in the system browser.
+        window.open(result.auth_url, '_blank', 'noopener');
+      } else if (!popup || popup.closed) {
         toast('浏览器阻止了授权弹窗，请点击页面中的链接继续。', 'warn');
       } else {
         popup.location.replace(result.auth_url);
@@ -2881,11 +3041,17 @@
     if (resultEl) resultEl.innerHTML = `<span class="spinner"></span>正在验证 IMAP 与 SMTP…`;
     setButtonLoading(button, true, '验证中…');
     try {
-      await api(`/api/accounts/${encodeURIComponent(activeSettings.accountId)}/test`, { method: 'POST' });
+      const result = await api(`/api/accounts/${encodeURIComponent(activeSettings.accountId)}/test`, { method: 'POST' });
+      if (result.account) updateAccountConnection(activeSettings.accountId, { account: result.account });
+      renderRail();
+      renderSidebar({ preserveScroll: true });
       if (resultEl) resultEl.innerHTML = `<span class="dot-ok"></span>连接正常，文件夹列表已更新`;
       toast('IMAP 与 SMTP 连接测试通过', 'success');
       await loadFolders({ refresh: true });
     } catch (error) {
+      updateAccountConnection(activeSettings.accountId, { error });
+      renderRail();
+      renderSidebar({ preserveScroll: true });
       if (resultEl) resultEl.innerHTML = `<span class="dot-err"></span>${esc(error.message)}`;
       toast(error.message, 'error', error.hint);
     } finally {
@@ -3025,6 +3191,12 @@
         break;
       case 'sync-current':
         await syncCurrentFolder();
+        break;
+      case 'check-account-status':
+        await checkAccountStatus(element.dataset.id, element);
+        break;
+      case 'check-all-statuses':
+        await checkAllStatuses(element);
         break;
       case 'refresh-folders':
         await refreshFolders(element);

@@ -342,7 +342,7 @@ def build_message(
     msg["Date"] = format_datetime(datetime.now(UTC))
     domain = sender_email.split("@", 1)[1] if "@" in sender_email else None
     msg["Message-ID"] = make_msgid(domain=domain)
-    msg["X-Mailer"] = "MailDesk 1.0"
+    msg["X-Mailer"] = "MailDesk 1.1"
     if reply_to_message is not None:
         if message_id:
             msg["In-Reply-To"] = _wrap_message_id(message_id)

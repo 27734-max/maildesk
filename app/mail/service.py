@@ -13,6 +13,7 @@ from app import __version__, db
 from app.config import (
     ACCOUNT_COLORS,
     DATA_DIR,
+    DESKTOP_MODE,
     INITIAL_SYNC_LIMIT,
     OLDER_SYNC_LIMIT,
     RAW_DIR,
@@ -66,6 +67,16 @@ def _addresses(value: Any) -> list[dict[str, str]]:
         return []
 
 
+def account_connection_status(row: dict[str, Any]) -> tuple[str, str, str]:
+    error = str(row.get("sync_error") or "").strip()
+    last_sync = row.get("last_sync_at")
+    if error:
+        return "error", "连接异常", error
+    if last_sync:
+        return "online", "连接正常", "凭据有效，可正常收发邮件。"
+    return "unknown", "尚未验证", "添加后还没有完成首次同步，点击可检测连接。"
+
+
 def serialize_account(row: dict[str, Any]) -> dict[str, Any]:
     provider_key = row.get("provider", "custom")
     try:
@@ -73,6 +84,7 @@ def serialize_account(row: dict[str, Any]) -> dict[str, Any]:
         provider_label = provider_info["label"]
     except KeyError:
         provider_label = provider_key
+    status, status_label, status_detail = account_connection_status(row)
     return {
         "id": row["id"],
         "provider": provider_key,
@@ -85,6 +97,9 @@ def serialize_account(row: dict[str, Any]) -> dict[str, Any]:
         "save_sent": bool(row.get("save_sent")),
         "last_sync_at": row.get("last_sync_at"),
         "sync_error": row.get("sync_error"),
+        "connection_status": status,
+        "connection_label": status_label,
+        "connection_detail": status_detail,
         "created_at": row.get("created_at"),
         "imap_host": row.get("imap_host"),
         "smtp_host": row.get("smtp_host"),
@@ -236,6 +251,7 @@ def bootstrap() -> dict[str, Any]:
         "version": __version__,
         "unread_total": sum(account["total_unread"] for account in accounts),
         "data_dir": str(DATA_DIR),
+        "desktop": DESKTOP_MODE,
         "limits": {"attachments": 10, "attachment_bytes": 20 * 1024 * 1024},
     }
 
@@ -617,9 +633,16 @@ def test_account(account_id: str) -> dict[str, Any]:
     except MailError as exc:
         db.update_account(account_id, {"sync_error": exc.message})
         raise
-    db.update_account(account_id, {"sync_error": None})
+    db.update_account(account_id, {"sync_error": None, "last_sync_at": db.now_iso()})
     db.replace_folders(account_id, folders)
-    return {"ok": True, "folders": len(folders)}
+    row = db.get_account(account_id)
+    assert row is not None
+    for item in db.list_accounts():
+        if item["id"] == account_id:
+            row["inbox_unread"] = item["inbox_unread"]
+            row["total_unread"] = item["total_unread"]
+            break
+    return {"ok": True, "folders": len(folders), "account": serialize_account(row)}
 
 
 # ---------------------------------------------------------------------------

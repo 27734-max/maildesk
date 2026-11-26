@@ -88,12 +88,15 @@ def test_bootstrap_empty(client):
     assert data["oauth"]["microsoft"]["redirect_uri"].endswith(
         "/api/oauth/microsoft/callback"
     )
+    assert data["desktop"] is False
 
 
 def test_create_account_does_not_expose_credentials(client, monkeypatch):
     account = create_account_via_api(client, monkeypatch=monkeypatch)
     assert account["email"] == "user@example.com"
     assert account["auth_type"] == "password"
+    assert account["connection_status"] == "online"
+    assert account["connection_label"] == "连接正常"
     assert "secret_enc" not in account
     assert "password" not in account
     stored = db.get_account(account["id"])
@@ -120,6 +123,29 @@ def test_create_account_validation(client):
     )
     assert response.status_code == 400
     assert response.json()["code"] == "auth_mode_not_supported"
+
+
+def test_connection_status_and_recheck(client, monkeypatch):
+    monkeypatch.setattr(service, "_probe_account", lambda _account: fake_folders())
+    account = create_account_via_api(client, monkeypatch=monkeypatch)
+    assert account["connection_status"] == "online"
+
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE accounts SET sync_error = ? WHERE id = ?",
+            ("OAuth token expired", account["id"]),
+        )
+    data = client.get("/api/bootstrap").json()
+    failed = next(item for item in data["accounts"] if item["id"] == account["id"])
+    assert failed["connection_status"] == "error"
+    assert failed["connection_label"] == "连接异常"
+
+    response = client.post(f"/api/accounts/{account['id']}/test")
+    assert response.status_code == 200, response.text
+    tested = response.json()["account"]
+    assert tested["connection_status"] == "online"
+    assert tested["connection_label"] == "连接正常"
+    assert tested["sync_error"] is None
 
 
 def test_duplicate_account_rejected(client, monkeypatch):

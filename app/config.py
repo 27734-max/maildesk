@@ -1,24 +1,39 @@
 from __future__ import annotations
 
+import logging
 import os
+import shutil
+import sys
 from pathlib import Path
 
 APP_NAME = "MailDesk"
 APP_NAME_CN = "邮枢"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+
+
+def _default_data_dir() -> Path:
+    if os.name == "nt":
+        root = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return root / "MailDesk"
+    return Path.home() / ".maildesk"
+
+
 DATA_DIR = (
-    Path(os.environ.get("MAILDESK_DATA_DIR") or (BASE_DIR / "data"))
+    Path(os.environ.get("MAILDESK_DATA_DIR") or _default_data_dir())
     .expanduser()
     .resolve()
 )
 DB_PATH = DATA_DIR / "maildesk.db"
 RAW_DIR = DATA_DIR / "raw"
 KEY_PATH = DATA_DIR / "key.bin"
+LOG_PATH = DATA_DIR / "maildesk.log"
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("MAILDESK_PORT", "8765"))
+DESKTOP_MODE = os.environ.get("MAILDESK_DESKTOP", "").lower() in {"1", "true", "yes"}
 
 
 # Google requires a loopback IP for desktop OAuth clients; Microsoft requires localhost.
@@ -37,16 +52,74 @@ OLDER_SYNC_LIMIT = 40
 
 ACCOUNT_COLORS = [
     "#0e6b5b",
-    "#c4633f",
-    "#3b6ea8",
-    "#7a5aa6",
-    "#a8762a",
+    "#c75b44",
+    "#3d6b99",
+    "#6f5a96",
+    "#5b6b78",
     "#2d7d8a",
     "#b34f6c",
     "#5d7b3c",
 ]
 
 
+def _legacy_data_candidates() -> list[Path]:
+    candidates = [
+        BASE_DIR / "data",
+        Path(sys.executable).resolve().parent / "data",
+        Path.cwd() / "data",
+    ]
+    result: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved == DATA_DIR or str(resolved) in seen:
+            continue
+        seen.add(str(resolved))
+        result.append(resolved)
+    return result
+
+
+def _migrate_legacy_data() -> None:
+    """Copy accounts from a pre-1.1 portable data directory on first launch.
+
+    The desktop app stores data under %LOCALAPPDATA%\\MailDesk. Older source
+    launches kept it in a `data` folder next to the project or executable.
+    Copying (never moving) preserves already configured mailboxes.
+    """
+    if os.environ.get("MAILDESK_DATA_DIR"):
+        return
+    if (DATA_DIR / "maildesk.db").exists():
+        return
+    if (DATA_DIR / "key.bin").exists():
+        # Never pair a new local key with an old encrypted database.
+        return
+    for legacy in _legacy_data_candidates():
+        if not (legacy / "maildesk.db").is_file():
+            continue
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            for item in legacy.iterdir():
+                if item.name in {"webview", "maildesk.log"}:
+                    continue
+                target = DATA_DIR / item.name
+                if item.is_dir():
+                    shutil.copytree(item, target, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(item, target)
+            logging.getLogger("maildesk").info(
+                "Migrated existing account data from %s to %s", legacy, DATA_DIR
+            )
+            return
+        except OSError:
+            logging.getLogger("maildesk").exception(
+                "Could not migrate existing account data from %s", legacy
+            )
+
+
 def ensure_dirs() -> None:
+    _migrate_legacy_data()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
