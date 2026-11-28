@@ -45,13 +45,33 @@ def test_parse_raw_message_html_sanitization_and_attachments():
     assert result.body_html is not None
     assert "<script" not in result.body_html.lower()
     assert "javascript:" not in result.body_html.lower()
-    assert "data:image/png;base64," in result.body_html
+    # Inline images stay as cid references and are handed to the caller as
+    # bytes so they can be stored outside the database.
+    assert "cid:inline-logo" in result.body_html
+    assert "data:image/png;base64," not in result.body_html
+    assert len(result.inline_images) == 1
+    inline = result.inline_images[0]
+    assert inline["cid"] == "inline-logo"
+    assert inline["content_type"] == "image/png"
+    assert inline["data"].startswith(b"\x89PNG")
     assert result.remote_images is True
     assert len(result.attachments) == 1
     assert result.attachments[0]["filename"] == "说明.pdf"
     assert result.attachments[0]["content_type"] == "application/pdf"
+    assert result.attachments[0]["part"] == "2"
     assert "这是纯文本正文" in result.body_text
     assert result.has_attachments is True
+
+
+def test_attachment_payload_by_part_number():
+    raw = build_raw_message()
+    assert parser.attachment_payload(raw, "2") == b"attachment contents"
+    try:
+        parser.attachment_payload(raw, "99")
+    except IndexError:
+        pass
+    else:
+        raise AssertionError("expected IndexError")
 
 
 def test_extract_attachment():

@@ -6,3 +6,5 @@ httpx>=0.27,<1
 python-multipart>=0.0.9,<1
 nh3>=0.2.18,<1
 pywebview>=6,<7; sys_platform == "win32"
+pystray>=0.19,<1; sys_platform == "win32"
+pillow>=10,<12; sys_platform == "win32"

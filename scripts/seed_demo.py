@@ -27,10 +27,37 @@ from app.config import DATA_DIR
 from app.security import encrypt_json
 
 
+DEMO_SENTINEL = ".maildesk-demo"
+
+
+def _is_demo_data_dir(path: Path) -> bool:
+    """True only for directories this script is allowed to wipe.
+
+    The data directory can be overridden with MAILDESK_DATA_DIR, which is also
+    how the real application points at a user's mailbox store. Deleting that
+    directory would destroy credentials and cached mail, so the reset below
+    refuses anything that is not obviously a throwaway demo directory.
+    """
+    if (path / DEMO_SENTINEL).exists():
+        return True
+    name = path.name.lower()
+    return name == "data-demo" or name.startswith("data-demo")
+
+
 def reset() -> None:
+    if DATA_DIR.exists() and not _is_demo_data_dir(DATA_DIR):
+        raise SystemExit(
+            f"拒绝重置：{DATA_DIR} 看起来不是演示数据目录。\n"
+            "请把 MAILDESK_DATA_DIR 指向 data-demo 之类的专用目录，"
+            "或先确认该目录可以被安全删除。"
+        )
     if DATA_DIR.exists():
         shutil.rmtree(DATA_DIR, ignore_errors=True)
     db.init_db()
+    try:
+        (DATA_DIR / DEMO_SENTINEL).write_text("MailDesk demo data\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def ago(days: int = 0, hours: int = 0, minutes: int = 0) -> int:
@@ -209,6 +236,7 @@ def add_message(
 
 
 def main() -> None:
+    print(f"Demo data directory: {DATA_DIR}")
     reset()
     accounts = [
         add_account(

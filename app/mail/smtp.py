@@ -15,7 +15,7 @@ from email.utils import format_datetime, formataddr, getaddresses, make_msgid
 from typing import Any
 
 from app import db
-from app.config import MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS
+from app.config import APP_VERSION, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS
 from app.mail import oauth
 from app.mail.errors import MailError
 from app.security import EncryptionError, decrypt_json
@@ -36,6 +36,22 @@ def friendly_smtp_error(exc: BaseException) -> MailError:
         return exc
     text = str(exc)
     lowered = text.lower()
+    if isinstance(exc, smtplib.SMTPResponseException):
+        try:
+            smtp_code = int(getattr(exc, "smtp_code", 0) or 0)
+        except (TypeError, ValueError):
+            smtp_code = 0
+        # 4xx is a transient failure (greylisting, mailbox busy, throttling);
+        # retrying later usually succeeds, so do not send users hunting for a
+        # problem in their message content.
+        if 400 <= smtp_code < 500:
+            return MailError(
+                f"邮件服务器暂时无法接收邮件（{smtp_code}）。",
+                code="smtp_temporary_failure",
+                hint="这是临时失败，请稍后重试；不需要修改邮件内容或附件。",
+                status_code=503,
+                details={"smtp_code": smtp_code},
+            )
     if isinstance(exc, smtplib.SMTPAuthenticationError):
         detail = _decode_smtp_error(exc)
         if (
@@ -117,7 +133,6 @@ def _smtp_login(server: smtplib.SMTP, account: dict[str, Any]) -> None:
         token = oauth.ensure_access_token(account, auth_data)
         auth_string = f"user={account['username']}\x01auth=Bearer {token}\x01\x01"
         encoded = base64.b64encode(auth_string.encode("utf-8")).decode("ascii")
-        server.ehlo()
         code, response = server.docmd("AUTH", "XOAUTH2 " + encoded)
         if code != 235:
             detail = (
@@ -342,7 +357,7 @@ def build_message(
     msg["Date"] = format_datetime(datetime.now(UTC))
     domain = sender_email.split("@", 1)[1] if "@" in sender_email else None
     msg["Message-ID"] = make_msgid(domain=domain)
-    msg["X-Mailer"] = "MailDesk 1.1"
+    msg["X-Mailer"] = f"MailDesk {APP_VERSION}"
     if reply_to_message is not None:
         if message_id:
             msg["In-Reply-To"] = _wrap_message_id(message_id)
@@ -387,7 +402,12 @@ def send_raw_message(
     msg: EmailMessage,
     sender: str,
     recipients: list[str],
-) -> None:
+) -> bytes:
+    """Send the message and return the exact serialized payload.
+
+    The payload is serialized once and reused by the caller (for the optional
+    "save to Sent" step) instead of serializing a second copy.
+    """
     try:
         server = _connect(account)
     except Exception as exc:
@@ -395,6 +415,7 @@ def send_raw_message(
     try:
         payload = msg.as_bytes(policy=policy.SMTP)
         server.sendmail(sender, recipients, payload)
+        return payload
     except Exception as exc:
         raise friendly_smtp_error(exc) from exc
     finally:
@@ -463,10 +484,10 @@ def prepare_and_send(
         attachments=attachments,
         reply_to_message=original,
     )
-    send_raw_message(account, msg, sender, recipients)
+    payload = send_raw_message(account, msg, sender, recipients)
     return {
         "ok": True,
         "message_id": str(msg.get("Message-ID", "")),
         "recipients": recipients,
-        "raw": msg.as_bytes(policy=policy.SMTP),
+        "raw": payload,
     }

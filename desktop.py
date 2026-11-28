@@ -134,6 +134,110 @@ class _UvicornThread(threading.Thread):
         self.server.should_exit = True
 
 
+def _close_action(exiting: bool, tray_available: bool) -> str:
+    """Decide what the window close button should do.
+
+    Returns "close" when the app is really exiting (or when the tray could not
+    be created and closing must keep its old meaning), otherwise "hide".
+    """
+    if exiting or not tray_available:
+        return "close"
+    return "hide"
+
+
+class TrayController:
+    """Small wrapper around pystray: open window / quit from the notification area."""
+
+    def __init__(self, icon_path: Path, window, on_exit) -> None:
+        self.window = window
+        self.on_exit = on_exit
+        self._icon = None
+        self._thread: threading.Thread | None = None
+        self._notified = False
+        try:
+            import pystray
+            from PIL import Image
+        except Exception:
+            logging.exception(
+                "系统托盘组件不可用（pystray/Pillow 未安装），关闭按钮将退出程序"
+            )
+            return
+        try:
+            if not icon_path.is_file():
+                logging.warning("托盘图标文件不存在：%s", icon_path)
+                return
+            image = Image.open(icon_path).convert("RGBA")
+            self._icon = pystray.Icon(
+                "maildesk",
+                image,
+                APP_TITLE,
+                menu=pystray.Menu(
+                    pystray.MenuItem("打开 MailDesk", self._open, default=True),
+                    pystray.Menu.SEPARATOR,
+                    pystray.MenuItem("退出", self._exit),
+                ),
+            )
+        except Exception:
+            logging.exception("创建托盘图标失败")
+            self._icon = None
+
+    @property
+    def available(self) -> bool:
+        return self._icon is not None
+
+    def start(self) -> None:
+        if self._icon is None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="MailDeskTray", daemon=True
+        )
+        self._thread.start()
+        logging.info("System tray icon started")
+
+    def _run(self) -> None:
+        try:
+            self._icon.run()
+        except Exception:
+            logging.exception("托盘图标循环意外结束")
+
+    def _open(self, _icon=None, _item=None) -> None:
+        try:
+            self.window.show()
+            self.window.restore()
+        except Exception:
+            logging.exception("从托盘恢复窗口失败")
+
+    def _exit(self, _icon=None, _item=None) -> None:
+        try:
+            self.on_exit()
+        except Exception:
+            logging.exception("托盘退出操作失败")
+
+    def notify_hidden(self) -> None:
+        """Show a balloon once, so the first close does not look like a crash."""
+        if self._icon is None or self._notified:
+            return
+        self._notified = True
+        try:
+            self._icon.notify(
+                "MailDesk 仍在后台运行，右键托盘图标可以退出。",
+                "已最小化到系统托盘",
+            )
+        except Exception:
+            logging.debug("托盘气泡提示失败", exc_info=True)
+
+    def stop(self) -> None:
+        icon = self._icon
+        if icon is None:
+            return
+        self._icon = None
+        try:
+            icon.stop()
+            logging.info("System tray icon stopped")
+        except Exception:
+            logging.debug("停止托盘图标失败", exc_info=True)
+
+
 def main() -> int:
     _enable_high_dpi()
     port = DEFAULT_PORT
@@ -202,6 +306,7 @@ def main() -> int:
     if getattr(sys, "frozen", False):
         icon_path = Path(sys._MEIPASS) / "assets" / "maildesk.ico"  # noqa: SLF001
 
+    tray: TrayController | None = None
     try:
         (DATA_DIR / "webview").mkdir(parents=True, exist_ok=True)
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
@@ -232,6 +337,43 @@ def main() -> int:
                 logging.debug("Could not read desktop viewport", exc_info=True)
 
         window.events.loaded += lambda: threading.Timer(1.2, log_viewport).start()
+
+        exit_requested = {"value": False}
+
+        def request_exit() -> None:
+            if exit_requested["value"]:
+                return
+            exit_requested["value"] = True
+            logging.info("Exit requested from tray")
+            try:
+                window.destroy()
+            except Exception:
+                logging.exception("从托盘退出时关闭窗口失败")
+                if tray is not None:
+                    tray.stop()
+
+        tray = TrayController(icon_path, window, request_exit)
+        if tray.available:
+            tray.start()
+        else:
+            logging.warning("系统托盘不可用，关闭窗口将直接退出程序")
+
+        def on_closing() -> bool:
+            action = _close_action(exit_requested["value"], bool(tray and tray.available))
+            if action == "close":
+                return True
+            try:
+                window.hide()
+            except Exception:
+                logging.exception("隐藏窗口失败，改为直接关闭")
+                return True
+            if tray is not None:
+                tray.notify_hidden()
+            logging.info("Window hidden to system tray")
+            return False
+
+        window.events.closing += on_closing
+
         webview.start(
             debug=os.environ.get("MAILDESK_WEBVIEW_DEBUG") == "1",
             private_mode=False,
@@ -244,6 +386,8 @@ def main() -> int:
             server_thread.stop()
         return 6
     finally:
+        if tray is not None:
+            tray.stop()
         if server_thread:
             server_thread.stop()
             server_thread.join(timeout=4)

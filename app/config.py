@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import shutil
 import sys
+import threading
 from pathlib import Path
 
 APP_NAME = "MailDesk"
 APP_NAME_CN = "邮枢"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
@@ -49,6 +51,13 @@ MAX_ATTACHMENTS = 10
 MAX_BODY_CACHE_BYTES = 30 * 1024 * 1024
 INITIAL_SYNC_LIMIT = 50
 OLDER_SYNC_LIMIT = 40
+# Inline (CID) images are stored next to the raw message instead of inside the
+# database; these caps keep a single message from writing gigabytes to disk.
+MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_INLINE_TOTAL_BYTES = 24 * 1024 * 1024
+# Per-process secret used to sign short-lived inline image URLs. The stored
+# HTML keeps `cid:` references, so a restart only invalidates in-flight URLs.
+INLINE_URL_SECRET = secrets.token_urlsafe(32)
 
 ACCOUNT_COLORS = [
     "#0e6b5b",
@@ -119,7 +128,29 @@ def _migrate_legacy_data() -> None:
             )
 
 
+_ENSURED = False
+_ENSURE_LOCK = threading.Lock()
+
+
 def ensure_dirs() -> None:
-    _migrate_legacy_data()
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    """Create the data directories once per process.
+
+    The migration check used to run on every database call; caching it keeps
+    the hot path free of repeated `stat`/`mkdir` syscalls.
+    """
+    global _ENSURED
+    if _ENSURED:
+        return
+    with _ENSURE_LOCK:
+        if _ENSURED:
+            return
+        _migrate_legacy_data()
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        RAW_DIR.mkdir(parents=True, exist_ok=True)
+        _ENSURED = True
+
+
+def reset_ensure_cache() -> None:
+    """Only used by tests that switch data directories at runtime."""
+    global _ENSURED
+    _ENSURED = False

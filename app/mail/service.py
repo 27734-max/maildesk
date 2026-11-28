@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import html
 import json
 import os
 import re
+import secrets
 import shutil
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from app import __version__, db
 from app.config import (
@@ -15,13 +20,18 @@ from app.config import (
     DATA_DIR,
     DESKTOP_MODE,
     INITIAL_SYNC_LIMIT,
+    INLINE_URL_SECRET,
+    MAX_INLINE_IMAGE_BYTES,
+    MAX_INLINE_TOTAL_BYTES,
     OLDER_SYNC_LIMIT,
+    PORT,
     RAW_DIR,
 )
 from app.mail import imap, smtp
 from app.mail.errors import MailError
 from app.mail.parser import (
     attachment_from_raw,
+    attachment_payload,
     has_remote_images,
     parse_raw_message,
 )
@@ -158,11 +168,22 @@ def serialize_summary(row: dict[str, Any]) -> dict[str, Any]:
 def serialize_detail(row: dict[str, Any]) -> dict[str, Any]:
     value = serialize_summary(row)
     attachments = _addresses(row.get("attachments_json"))
+    inline_images = _addresses(row.get("inline_json"))
     value.update(
         {
-            "body_html": row.get("body_html"),
+            # The HTML body is served by a dedicated endpoint so it gets its
+            # own CSP header and can be rendered in a sandboxed frame.
+            "body_url": email_frame_url(row["id"]),
             "body_text": row.get("body_text") or "",
             "attachments": attachments,
+            "inline_images": [
+                {
+                    "cid": item.get("cid"),
+                    "content_type": item.get("content_type"),
+                    "url": _inline_url(row["id"], index),
+                }
+                for index, item in enumerate(inline_images)
+            ],
             "remote_images": has_remote_images(row.get("body_html")),
             "raw_available": bool(
                 row.get("raw_path") and Path(row["raw_path"]).exists()
@@ -278,8 +299,15 @@ def _clean_display_name(value: str | None, email: str) -> str:
 
 
 def _next_color() -> str:
-    accounts = db.list_accounts()
-    return ACCOUNT_COLORS[len(accounts) % len(ACCOUNT_COLORS)]
+    return ACCOUNT_COLORS[db.count_accounts() % len(ACCOUNT_COLORS)]
+
+
+def _with_unread(row: dict[str, Any]) -> dict[str, Any]:
+    """Attach unread counters to a single account row without rescanning all."""
+    counts = db.account_unread(row["id"])
+    row["inbox_unread"] = counts["inbox_unread"]
+    row["total_unread"] = counts["total_unread"]
+    return row
 
 
 def _validate_host(value: str | None, label: str) -> str:
@@ -486,12 +514,7 @@ def create_or_update_oauth_account(
         db.replace_folders(existing["id"], folders)
         row = db.get_account(existing["id"])
         assert row is not None
-        for account_row in db.list_accounts():
-            if account_row["id"] == row["id"]:
-                row["inbox_unread"] = account_row["inbox_unread"]
-                row["total_unread"] = account_row["total_unread"]
-                break
-        return serialize_account(row)
+        return serialize_account(_with_unread(row))
 
     account_data = _account_data(
         provider=provider,
@@ -604,12 +627,7 @@ def update_account(account_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise MailError("账户不存在。", code="account_not_found", status_code=404)
     row = db.get_account(account_id)
     assert row is not None
-    for item in db.list_accounts():
-        if item["id"] == account_id:
-            row["inbox_unread"] = item["inbox_unread"]
-            row["total_unread"] = item["total_unread"]
-            break
-    return serialize_account(row)
+    return serialize_account(_with_unread(row))
 
 
 def delete_account(account_id: str) -> None:
@@ -637,12 +655,7 @@ def test_account(account_id: str) -> dict[str, Any]:
     db.replace_folders(account_id, folders)
     row = db.get_account(account_id)
     assert row is not None
-    for item in db.list_accounts():
-        if item["id"] == account_id:
-            row["inbox_unread"] = item["inbox_unread"]
-            row["total_unread"] = item["total_unread"]
-            break
-    return {"ok": True, "folders": len(folders), "account": serialize_account(row)}
+    return {"ok": True, "folders": len(folders), "account": serialize_account(_with_unread(row))}
 
 
 # ---------------------------------------------------------------------------
@@ -662,6 +675,24 @@ def list_folders(account_id: str, refresh: bool = False) -> list[dict[str, Any]]
             db.update_account(account_id, {"sync_error": exc.message})
             raise
     return [serialize_folder(row) for row in db.list_folders(account_id)]
+
+
+def _refresh_recent_flags(
+    client: Any, account_id: str, folder: str, limit: int = 30
+) -> int:
+    """Pull FLAGS for the newest cached messages so read/star state stays fresh.
+
+    This replaces re-fetching full envelopes for the newest 30 messages on
+    every sync, which also made the reported "updated" count misleading.
+    """
+    uids = db.recent_message_uids(account_id, folder, limit)
+    if not uids:
+        return 0
+    try:
+        flags = imap.fetch_flags(client, uids)
+    except MailError:
+        return 0
+    return db.update_flags_by_uid(account_id, folder, flags)
 
 
 def sync_folder(
@@ -698,43 +729,46 @@ def sync_folder(
     try:
         bounds = db.get_message_bounds(account_id, folder)
         effective_mode = mode
+        folder_rebuilt = False
         if mode == "auto":
             effective_mode = "new" if bounds["count"] else "initial"
         with imap.imap_session(account) as client:
             uidvalidity = imap.select_folder(client, folder, readonly=True)
             local_uidvalidity = int(folder_row.get("uidvalidity") or 0)
             if uidvalidity and local_uidvalidity and uidvalidity != local_uidvalidity:
-                db.clear_folder_messages(account_id, folder)
+                # Defer clearing the cache until the replacement page has been
+                # fetched; a network failure must not wipe offline mail.
+                folder_rebuilt = True
                 db.set_folder_uidvalidity(account_id, folder, uidvalidity)
                 local_uidvalidity = uidvalidity
                 effective_mode = "initial"
                 bounds = {"count": 0, "min_uid": 0, "max_uid": 0}
             if not uidvalidity:
                 uidvalidity = local_uidvalidity
-            all_uids = imap.search_all_uids(client)
-            if effective_mode == "older":
-                if not bounds["min_uid"]:
-                    effective_mode = "initial"
-                else:
-                    eligible = [uid for uid in all_uids if uid < bounds["min_uid"]]
-                    target = eligible[-requested_limit:]
-                    has_more = len(eligible) > len(target)
-            if effective_mode == "initial":
-                target = all_uids[-requested_limit:] if all_uids else []
-                has_more = len(all_uids) > len(target)
-            elif effective_mode == "new":
-                latest = all_uids[-30:] if all_uids else []
-                new_uids = [uid for uid in all_uids if uid > bounds["max_uid"]]
-                truncated = len(new_uids) > 500
-                if truncated:
-                    new_uids = new_uids[-500:]
-                target = sorted(set(new_uids) | set(latest))
-                has_more = (
-                    bool(all_uids and target and all_uids[0] < min(target)) or truncated
-                )
 
-            if not uidvalidity:
-                uidvalidity = int(folder_row.get("uidvalidity") or 0)
+            target: list[int] = []
+            if effective_mode == "initial" or (
+                effective_mode == "older" and not bounds["min_uid"]
+            ) or (effective_mode == "new" and not bounds["max_uid"]):
+                # First sync for this folder (or a rebuilt UIDVALIDITY): the
+                # newest page is only discoverable with a full UID search.
+                effective_mode = "initial"
+                all_uids = imap.search_all_uids(client)
+                target = all_uids[-requested_limit:] if all_uids else []
+            elif effective_mode == "older":
+                target = imap.search_older_uids(
+                    client, bounds["min_uid"]
+                )[-requested_limit:]
+            else:
+                # Incremental: ask the server only for UIDs above the newest
+                # cached one instead of downloading the whole UID list, then
+                # keep the newest page so a large backlog cannot block a
+                # single request.
+                target = imap.search_new_uids(client, bounds["max_uid"])
+                if len(target) > requested_limit:
+                    target = target[-requested_limit:]
+
+            parsed: list[dict[str, Any]] = []
             if target:
                 parsed = imap.fetch_messages(
                     client,
@@ -743,17 +777,25 @@ def sync_folder(
                     folder=folder,
                     uidvalidity=uidvalidity,
                 )
-            else:
-                parsed = []
+            if folder_rebuilt:
+                db.clear_folder_messages(account_id, folder)
             added, updated = db.upsert_messages(parsed)
             db.set_folder_uidvalidity(account_id, folder, uidvalidity)
+            flags_updated = _refresh_recent_flags(client, account_id, folder)
             db.set_folder_synced(account_id, folder)
+            server_count = imap.message_count(client, folder)
+        local_count = db.get_message_bounds(account_id, folder)["count"]
+        if server_count is not None:
+            has_more = server_count > local_count
+        else:
+            has_more = effective_mode == "initial" and len(target) >= requested_limit
         return {
             "ok": True,
             "folder": folder,
             "mode": effective_mode,
             "added": added,
             "updated": updated,
+            "flags_updated": flags_updated,
             "fetched": len(parsed),
             "uidvalidity": uidvalidity,
             "has_more": has_more,
@@ -859,6 +901,253 @@ def _cache_raw(account_id: str, message_id: str, raw: bytes) -> str | None:
         return None
 
 
+def _inline_signature(message_id: str, index: int) -> str:
+    digest = hmac.new(
+        INLINE_URL_SECRET.encode("utf-8"),
+        f"{message_id}:{index}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return digest[:32]
+
+
+def _inline_url(message_id: str, index: int) -> str:
+    return (
+        f"/api/messages/{quote(message_id, safe='')}/inline/{index}"
+        f"?k={_inline_signature(message_id, index)}"
+    )
+
+
+def verify_inline_token(message_id: str, index: int, token: str | None) -> bool:
+    if not token:
+        return False
+    expected = _inline_signature(message_id, index)
+    try:
+        return hmac.compare_digest(
+            expected.encode("utf-8"), str(token).encode("utf-8", "surrogateescape")
+        )
+    except (TypeError, UnicodeError):
+        return False
+
+
+def _rewrite_cid(
+    html: str, message_id: str, inline_images: list[dict[str, Any]]
+) -> str:
+    """Point `cid:` references at the tokenized inline image endpoint.
+
+    References are resolved as whole tokens (not prefixes), so cids such as
+    `logo` and `logo2` cannot corrupt each other's URLs. The stored HTML keeps
+    the original cid references, so the signature can be regenerated on every
+    read (it is process-local).
+    """
+    lookup: dict[str, str] = {}
+    for index, item in enumerate(inline_images):
+        cid = str(item.get("cid") or "").strip()
+        if not cid:
+            continue
+        url = _inline_url(message_id, index)
+        for variant in {
+            cid,
+            quote(cid, safe=""),
+            quote(cid, safe="@"),
+            cid.replace("@", "%40"),
+        }:
+            if variant:
+                lookup[variant.casefold()] = url
+    if not lookup:
+        return html
+
+    def replace(match: re.Match[str]) -> str:
+        ref = match.group(1)
+        return lookup.get(ref.casefold(), match.group(0))
+
+    return re.sub(r"cid:([^\"'\s<>()]+)", replace, html, flags=re.IGNORECASE)
+
+
+def _cache_inline(
+    account_id: str, message_id: str, inline_images: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Write inline images next to the raw message instead of into SQLite."""
+    safe_account = SAFE_ID_RE.sub("", account_id)
+    safe_message = SAFE_ID_RE.sub("", message_id)
+    if not safe_account or not safe_message or not inline_images:
+        return []
+    directory = RAW_DIR / safe_account
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return []
+    stored: list[dict[str, Any]] = []
+    total = 0
+    for item in inline_images:
+        data = item.get("data")
+        if not isinstance(data, bytes) or not data:
+            continue
+        if len(data) > MAX_INLINE_IMAGE_BYTES:
+            continue
+        if total + len(data) > MAX_INLINE_TOTAL_BYTES:
+            break
+        index = len(stored)
+        path = directory / f"{safe_message}.inline{index}"
+        temp = path.with_suffix(f".inline{index}.tmp")
+        try:
+            temp.write_bytes(data)
+            os.replace(temp, path)
+        except OSError:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        total += len(data)
+        stored.append(
+            {
+                "cid": item.get("cid"),
+                "part": item.get("part"),
+                "content_type": item.get("content_type") or "image/png",
+                "size": len(data),
+                "file": path.name,
+            }
+        )
+    return stored
+
+
+def _body_signature(message_id: str) -> str:
+    digest = hmac.new(
+        INLINE_URL_SECRET.encode("utf-8"),
+        f"{message_id}:body".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return digest[:32]
+
+
+def email_frame_url(message_id: str) -> str:
+    return (
+        f"/api/messages/{quote(message_id, safe='')}/body"
+        f"?k={_body_signature(message_id)}"
+    )
+
+
+def verify_body_token(message_id: str, token: str | None) -> bool:
+    if not token:
+        return False
+    expected = _body_signature(message_id)
+    try:
+        return hmac.compare_digest(
+            expected.encode("utf-8"), str(token).encode("utf-8", "surrogateescape")
+        )
+    except (TypeError, UnicodeError):
+        return False
+
+
+_EMAIL_FRAME_CSS = """
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  html { background: transparent; }
+  body {
+    margin: 0; padding: 0 2px 12px;
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    font-size: 15px; line-height: 1.72; color: #26332d;
+    word-wrap: break-word; overflow-wrap: anywhere;
+    -webkit-font-smoothing: antialiased;
+  }
+  img { max-width: 100% !important; height: auto !important; border: 0; }
+  table { max-width: 100% !important; border-collapse: collapse; }
+  td, th { max-width: 100%; }
+  a { color: #0e6b5b; text-decoration: underline; text-underline-offset: 2px; }
+  a:hover { color: #094f43; }
+  blockquote {
+    margin: 0 0 12px; padding: 2px 0 2px 14px;
+    border-left: 2.5px solid #d8d2c6; color: #68746d;
+  }
+  pre, code { font-family: "Cascadia Code", Consolas, "Courier New", monospace; font-size: 12.5px; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f7f4ec; padding: 12px 14px; border-radius: 8px; }
+  .plain-body { margin: 0; padding: 0; background: transparent; border-radius: 0; font-family: inherit; font-size: 15px; line-height: 1.8; }
+  hr { border: 0; border-top: 1px solid #e7e1d5; margin: 18px 0; }
+  h1, h2, h3, h4 { line-height: 1.4; color: #1f2c26; }
+  h1 { font-size: 24px; } h2 { font-size: 20px; } h3 { font-size: 17px; }
+  p { margin-top: 0; }
+  ::selection { background: #cfe6dc; }
+"""
+
+_EMAIL_RESIZE_SCRIPT = """
+      (function () {
+        var last = 0;
+        function send() {
+          var doc = document.documentElement;
+          var height = Math.max(
+            doc ? doc.scrollHeight : 0,
+            document.body ? document.body.scrollHeight : 0,
+            160
+          );
+          if (Math.abs(height - last) < 2) return;
+          last = height;
+          parent.postMessage({ type: 'maildesk-height', height: height }, '*');
+        }
+        window.addEventListener('load', send);
+        window.addEventListener('resize', send);
+        if (window.ResizeObserver) new ResizeObserver(send).observe(document.documentElement);
+        Array.prototype.forEach.call(document.querySelectorAll('img'), function (img) {
+          img.addEventListener('load', send);
+          img.addEventListener('error', send);
+        });
+        setTimeout(send, 60);
+        setTimeout(send, 400);
+      })();
+"""
+
+
+def _email_csp(allow_remote: bool, nonce: str) -> str:
+    remote = " http: https:" if allow_remote else ""
+    origins = f"http://127.0.0.1:{PORT} http://localhost:{PORT}"
+    return (
+        "default-src 'none'; "
+        f"img-src data: cid: {origins}{remote}; "
+        "style-src 'unsafe-inline'; "
+        f"script-src 'nonce-{nonce}'; "
+        f"font-src data:{remote}; "
+        f"media-src data:{remote}; "
+        "base-uri 'none'; form-action 'none'"
+    )
+
+
+def _email_document_html(body_html: str, nonce: str) -> str:
+    return (
+        '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n'
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '<meta name="referrer" content="no-referrer">\n'
+        "<base target=\"_blank\">\n<style>"
+        + _EMAIL_FRAME_CSS
+        + "</style>\n</head>\n<body dir=\"auto\">"
+        + body_html
+        + f'<script nonce="{nonce}">{_EMAIL_RESIZE_SCRIPT}</script>'
+        + "</body>\n</html>"
+    )
+
+
+def email_document(
+    message_id: str, *, allow_remote: bool = False
+) -> tuple[str, str]:
+    """Render the HTML document for the reader iframe with its own CSP.
+
+    Serving it from a URL (instead of `srcdoc`) means the parent page's CSP is
+    not inherited, so the height reporter can run under a one-time nonce.
+    """
+    row = db.get_message(message_id)
+    if not row:
+        raise MailError("找不到这封邮件。", code="message_not_found", status_code=404)
+    inline_images = _addresses(row.get("inline_json"))
+    body_html = row.get("body_html")
+    if body_html:
+        if inline_images:
+            body_html = _rewrite_cid(body_html, message_id, inline_images)
+    else:
+        text = html.escape(row.get("body_text") or "（无正文）")
+        body_html = f'<pre class="plain-body">{text}</pre>'
+    nonce = secrets.token_hex(16)
+    return _email_document_html(body_html, nonce), _email_csp(allow_remote, nonce)
+
+
 def _mark_seen(
     account: dict[str, Any], row: dict[str, Any], flags: list[str] | None = None
 ) -> tuple[list[str], str | None]:
@@ -945,11 +1234,13 @@ def open_message(message_id: str, *, mark_read: bool = True) -> dict[str, Any]:
             hint="你仍可以在阅读窗格右上角下载原始 .eml 文件。",
             status_code=413,
         ) from exc
+    inline_meta = _cache_inline(account["id"], message_id, parsed.inline_images)
     db.save_message_body(
         message_id,
         body_html=parsed.body_html,
         body_text=parsed.body_text,
         attachments=parsed.attachments,
+        inline_images=inline_meta,
         snippet=parsed.snippet,
         has_attachments=parsed.has_attachments,
         raw_path=raw_path,
@@ -1052,9 +1343,20 @@ def get_attachment(message_id: str, index: int) -> tuple[dict[str, Any], bytes]:
         raise MailError(
             "邮件所属账户已被删除。", code="account_not_found", status_code=404
         )
+    attachments = _addresses(row.get("attachments_json"))
+    if index < 0 or index >= len(attachments):
+        raise MailError(
+            "附件不存在。", code="attachment_not_found", status_code=404
+        )
+    meta = attachments[index]
     raw = _ensure_raw_bytes(row, account)
+    part = str(meta.get("part") or "").strip()
     try:
-        meta, data = attachment_from_raw(raw, index)
+        if part:
+            data = attachment_payload(raw, part)
+        else:
+            # Older cached messages may lack the part number.
+            data = attachment_from_raw(raw, index)[1]
     except IndexError as exc:
         raise MailError(
             "附件不存在。", code="attachment_not_found", status_code=404
@@ -1064,6 +1366,122 @@ def get_attachment(message_id: str, index: int) -> tuple[dict[str, Any], bytes]:
             "无法解析附件内容。", code="attachment_parse_failed", status_code=500
         ) from exc
     return meta, data
+
+
+# Inline images are rendered inside the reader and served from the app origin,
+# so only raster types are echoed back. Anything else (notably SVG, which can
+# execute script when opened as a top-level document) is downgraded.
+INLINE_SAFE_TYPES = {
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+}
+
+
+def _safe_inline_type(value: Any) -> str:
+    ctype = str(value or "").split(";", 1)[0].strip().lower()
+    return ctype if ctype in INLINE_SAFE_TYPES else "application/octet-stream"
+
+
+def get_inline(message_id: str, index: int) -> tuple[str, bytes]:
+    row = db.get_message(message_id)
+    if not row:
+        raise MailError("找不到这封邮件。", code="message_not_found", status_code=404)
+    items = _addresses(row.get("inline_json"))
+    if index < 0 or index >= len(items):
+        raise MailError(
+            "内嵌图片不存在。", code="inline_not_found", status_code=404
+        )
+    item = items[index]
+    safe_account = SAFE_ID_RE.sub("", row["account_id"])
+    filename = str(item.get("file") or "")
+    if not safe_account or not filename:
+        raise MailError("内嵌图片不存在。", code="inline_not_found", status_code=404)
+    path = (RAW_DIR / safe_account / filename).resolve()
+    if RAW_DIR.resolve() not in path.parents or not path.is_file():
+        raise MailError("内嵌图片不存在。", code="inline_not_found", status_code=404)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise MailError(
+            "无法读取内嵌图片。", code="inline_read_failed", status_code=500
+        ) from exc
+    return _safe_inline_type(item.get("content_type")), data
+
+
+def mark_all_read(account_id: str, folder: str = "INBOX") -> dict[str, Any]:
+    """Mark every unread message in a folder as read, on the server first.
+
+    The IMAP flag update is attempted before the local update so a failed
+    network call does not leave the UI claiming messages were read.
+    """
+    account = db.get_account(account_id)
+    if not account:
+        raise MailError("账户不存在。", code="account_not_found", status_code=404)
+    folder = (folder or "INBOX").strip()
+    folder_row = db.get_folder(account_id, folder)
+    if not folder_row:
+        raise MailError(
+            "找不到这个文件夹，请刷新文件夹列表。",
+            code="folder_not_found",
+            status_code=404,
+        )
+    if not folder_row.get("selectable"):
+        raise MailError("这个文件夹不支持该操作。", code="folder_not_selectable")
+    uids = db.unread_uids(account_id, folder)
+    if uids:
+        try:
+            with imap.imap_session(account) as client:
+                uidvalidity = imap.select_folder(client, folder, readonly=False)
+                local_uidvalidity = int(folder_row.get("uidvalidity") or 0)
+                if uidvalidity and local_uidvalidity and uidvalidity != local_uidvalidity:
+                    raise MailError(
+                        "邮件所在的文件夹已被服务器重建，请刷新后重试。",
+                        code="folder_rebuilt",
+                        status_code=409,
+                    )
+                imap.add_flags(client, uids, ["\\Seen"])
+        except MailError as exc:
+            db.update_account(account_id, {"sync_error": exc.message})
+            raise
+    marked = db.mark_folder_seen(account_id, folder)
+    row = db.get_account(account_id)
+    assert row is not None
+    return {
+        "ok": True,
+        "marked": marked,
+        "account": serialize_account(_with_unread(row)),
+        "folders": [serialize_folder(item) for item in db.list_folders(account_id)],
+    }
+
+
+def mark_all_read_unified(folder: str = "INBOX") -> dict[str, Any]:
+    total = 0
+    warnings: list[str] = []
+    accounts: list[dict[str, Any]] = []
+    first_error: MailError | None = None
+    for account in db.list_accounts():
+        if not db.get_folder(account["id"], folder):
+            continue
+        try:
+            result = mark_all_read(account["id"], folder)
+        except MailError as exc:
+            warnings.append(f"{account['email']}：{exc.message}")
+            if first_error is None:
+                first_error = exc
+            continue
+        total += int(result["marked"])
+        accounts.append(result["account"])
+    if first_error is not None and not accounts:
+        raise first_error
+    return {
+        "ok": True,
+        "marked": total,
+        "accounts": accounts,
+        "warnings": warnings,
+    }
 
 
 def get_raw(message_id: str) -> tuple[bytes, str]:

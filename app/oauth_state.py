@@ -49,8 +49,10 @@ def _cleanup() -> None:
     expired = []
     for state, item in _PENDING.items():
         age = now - item.created_at
-        if item.status == "pending" and age > PENDING_TTL_SECONDS or (
-            item.status != "pending"
+        if item.status in {"pending", "processing"} and age > PENDING_TTL_SECONDS:
+            expired.append(state)
+        elif (
+            item.status not in {"pending", "processing"}
             and item.completed_at
             and now - item.completed_at > DONE_TTL_SECONDS
         ):
@@ -90,6 +92,21 @@ def get_pending(state: str) -> PendingOAuth | None:
     with _LOCK:
         _cleanup()
         return _PENDING.get(state)
+
+
+def claim_pending(state: str) -> bool:
+    """Atomically take ownership of a pending request.
+
+    Only one callback request may exchange the authorization code; a second
+    concurrent request (page reload, browser retry) would consume an already
+    used code and could overwrite a successful result with an error.
+    """
+    with _LOCK:
+        item = _PENDING.get(state)
+        if item is None or item.status != "pending":
+            return False
+        item.status = "processing"
+        return True
 
 
 def complete_pending(

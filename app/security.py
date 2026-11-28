@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -138,38 +139,48 @@ def _atomic_write(path: Path, data: bytes) -> None:
             pass
 
 
+_KEY_LOCK = threading.Lock()
+
+
 def _load_key() -> bytes:
+    """Load the Fernet key, creating it exactly once even under concurrency.
+
+    Without the lock two threads could both observe a missing key file, each
+    generate a different key, and the last writer would win: anything encrypted
+    with the losing key becomes permanently unreadable.
+    """
     ensure_dirs()
-    if not KEY_PATH.exists():
-        key = Fernet.generate_key()
-        if _WINDOWS:
+    with _KEY_LOCK:
+        if not KEY_PATH.exists():
+            key = Fernet.generate_key()
+            if _WINDOWS:
+                try:
+                    payload = _KEY_MAGIC_DPAPI + _dpapi_protect(key)
+                except OSError as exc:
+                    raise EncryptionError(
+                        "无法使用 Windows 凭据保护初始化本地密钥，请检查当前用户权限。"
+                    ) from exc
+            else:
+                payload = _KEY_MAGIC_RAW + key
+            _atomic_write(KEY_PATH, payload)
+            return key
+
+        payload = KEY_PATH.read_bytes()
+        if payload.startswith(_KEY_MAGIC_DPAPI):
+            if not _WINDOWS:
+                raise EncryptionError(
+                    "此密钥文件由 Windows DPAPI 创建，请在原 Windows 用户下运行。"
+                )
             try:
-                payload = _KEY_MAGIC_DPAPI + _dpapi_protect(key)
+                return _dpapi_unprotect(payload[len(_KEY_MAGIC_DPAPI) :])
             except OSError as exc:
                 raise EncryptionError(
-                    "无法使用 Windows 凭据保护初始化本地密钥，请检查当前用户权限。"
+                    "无法解密本地密钥。它只能由创建它的 Windows 用户在此电脑上使用。"
                 ) from exc
-        else:
-            payload = _KEY_MAGIC_RAW + key
-        _atomic_write(KEY_PATH, payload)
-        return key
-
-    payload = KEY_PATH.read_bytes()
-    if payload.startswith(_KEY_MAGIC_DPAPI):
-        if not _WINDOWS:
-            raise EncryptionError(
-                "此密钥文件由 Windows DPAPI 创建，请在原 Windows 用户下运行。"
-            )
-        try:
-            return _dpapi_unprotect(payload[len(_KEY_MAGIC_DPAPI) :])
-        except OSError as exc:
-            raise EncryptionError(
-                "无法解密本地密钥。它只能由创建它的 Windows 用户在此电脑上使用。"
-            ) from exc
-    if payload.startswith(_KEY_MAGIC_RAW):
-        return payload[len(_KEY_MAGIC_RAW) :]
-    # Very old/plain key format.
-    return payload.strip()
+        if payload.startswith(_KEY_MAGIC_RAW):
+            return payload[len(_KEY_MAGIC_RAW) :]
+        # Very old/plain key format.
+        return payload.strip()
 
 
 _fernets: dict[str, Fernet] = {}

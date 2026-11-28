@@ -29,6 +29,7 @@ from app.mail import oauth, service
 from app.mail.errors import MailError
 from app.mail.oauth import normalize_tenant
 from app.oauth_state import (
+    claim_pending,
     complete_pending,
     create_pending,
     get_pending,
@@ -43,6 +44,12 @@ CALLBACK_PATHS = {
     "/api/oauth/google/callback",
     "/api/oauth/microsoft/callback",
 }
+# Inline images are loaded by a sandboxed <iframe>, which cannot send the
+# session header; they use a per-message HMAC in the query string instead.
+INLINE_PATH_RE = re.compile(r"^/api/messages/([^/]+)/inline/(\d+)$")
+# The reader frame is a full HTML document with its own CSP header, so the
+# global CSP and X-Frame-Options must not be applied to it.
+FRAME_DOC_PATH_RE = re.compile(r"^/api/messages/([^/]+)/body$")
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +95,10 @@ class SyncRequest(BaseModel):
     limit: int | None = None
 
 
+class ReadAllRequest(BaseModel):
+    folder: str = "INBOX"
+
+
 class OpenMessageRequest(BaseModel):
     mark_read: bool = True
 
@@ -119,6 +130,21 @@ def _hostname(host_header: str) -> str:
     return host.lower()
 
 
+def _matches_token(provided: str, expected: str) -> bool:
+    """Constant-time compare that tolerates non-ASCII input.
+
+    `secrets.compare_digest` raises TypeError when a str contains non-ASCII
+    characters, which would turn a malformed token into a 500 instead of a 401.
+    """
+    try:
+        return secrets.compare_digest(
+            provided.encode("utf-8", "surrogateescape"),
+            expected.encode("utf-8", "surrogateescape"),
+        )
+    except (TypeError, UnicodeError):
+        return False
+
+
 class SecurityMiddleware(BaseHTTPMiddleware):
     def __init__(self, app: FastAPI, token: str, testing: bool = False) -> None:  # type: ignore[override]
         super().__init__(app)
@@ -137,9 +163,25 @@ class SecurityMiddleware(BaseHTTPMiddleware):
             )
 
         path = request.url.path
+        frame_doc = bool(FRAME_DOC_PATH_RE.match(path))
         if path.startswith("/api/") and path not in CALLBACK_PATHS:
             provided = request.headers.get("x-maildesk-token", "")
-            if not provided or not secrets.compare_digest(provided, self.token):
+            authorized = _matches_token(provided, self.token)
+            if not authorized:
+                match = INLINE_PATH_RE.match(path)
+                if match:
+                    authorized = service.verify_inline_token(
+                        match.group(1),
+                        int(match.group(2)),
+                        request.query_params.get("k"),
+                    )
+                else:
+                    body_match = FRAME_DOC_PATH_RE.match(path)
+                    if body_match:
+                        authorized = service.verify_body_token(
+                            body_match.group(1), request.query_params.get("k")
+                        )
+            if not authorized:
                 return JSONResponse(
                     {
                         "detail": "会话令牌无效，请刷新页面后重试。",
@@ -165,15 +207,16 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["X-Frame-Options"] = "DENY"
+        if not frame_doc:
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: https: http:; font-src 'self' data:; "
+                "connect-src 'self'; frame-src 'self' data: blob:; media-src 'self' data: blob:; "
+                "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            )
         response.headers["Permissions-Policy"] = (
             "camera=(), microphone=(), geolocation=()"
-        )
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: https: http:; font-src 'self' data:; "
-            "connect-src 'self'; frame-src 'self' data: blob:; media-src 'self' data: blob:; "
-            "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         )
         if path == "/" or path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
@@ -379,6 +422,10 @@ def create_app(*, testing: bool = False) -> FastAPI:
     def test_account(account_id: str) -> dict[str, Any]:
         return service.test_account(account_id)
 
+    @app.post("/api/accounts/{account_id}/read-all")
+    def mark_account_read(account_id: str, payload: ReadAllRequest) -> dict[str, Any]:
+        return service.mark_all_read(account_id, payload.folder)
+
     # ------------------------------------------------------------------
     # Folders and syncing
     # ------------------------------------------------------------------
@@ -409,6 +456,10 @@ def create_app(*, testing: bool = False) -> FastAPI:
             limit=limit,
             offset=offset,
         )
+
+    @app.post("/api/inbox/read-all")
+    def mark_inbox_read() -> dict[str, Any]:
+        return service.mark_all_read_unified()
 
     @app.get("/api/accounts/{account_id}/messages")
     def messages(
@@ -446,6 +497,32 @@ def create_app(*, testing: bool = False) -> FastAPI:
                 message_id, seen=payload.seen, flagged=payload.flagged
             )
         }
+
+    @app.get("/api/messages/{message_id}/body")
+    def message_body(
+        message_id: str, remote: bool = Query(default=False)
+    ) -> HTMLResponse:
+        html, csp = service.email_document(message_id, allow_remote=remote)
+        return HTMLResponse(
+            html,
+            headers={
+                "Content-Security-Policy": csp,
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
+    @app.get("/api/messages/{message_id}/inline/{index}")
+    def download_inline(message_id: str, index: int) -> Response:
+        content_type, data = service.get_inline(message_id, index)
+        return Response(
+            content=data,
+            media_type=content_type,
+            headers={
+                # Render inside <img>, but never as a top-level document.
+                "Content-Disposition": 'attachment; filename="inline"',
+            },
+        )
 
     @app.get("/api/messages/{message_id}/attachments/{index}")
     def download_attachment(message_id: str, index: int) -> Response:
@@ -624,6 +701,13 @@ def create_app(*, testing: bool = False) -> FastAPI:
                 title="授权未完成",
                 message=item.error or "上一次授权没有完成，请重新发起。",
                 hint=item.hint or "",
+                success=False,
+            )
+        if not claim_pending(state):
+            # Another callback request is already exchanging this code.
+            return _callback_page(
+                title="授权正在处理中",
+                message="这个授权请求正在处理中，请稍候片刻。",
                 success=False,
             )
         if error:

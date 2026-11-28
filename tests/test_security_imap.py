@@ -68,6 +68,7 @@ def test_friendly_error_mapping():
 
 def test_bodystructure_detection():
     leaf_text = (b"TEXT", b"PLAIN", (b"CHARSET", b"UTF-8"), None, None, b"7BIT", 10, 1)
+    # RFC 3501 single-part layout: 7=md5, 8=disposition, 9=language, 10=location.
     leaf_pdf = (
         b"APPLICATION",
         b"PDF",
@@ -77,8 +78,9 @@ def test_bodystructure_detection():
         b"BASE64",
         400,
         None,
-        None,
         (b"ATTACHMENT", (b"FILENAME", b"a.pdf")),
+        None,
+        None,
     )
     leaf_image = (
         b"IMAGE",
@@ -89,8 +91,34 @@ def test_bodystructure_detection():
         b"BASE64",
         400,
         None,
-        None,
         (b"INLINE", (b"FILENAME", b"logo.png")),
+        None,
+        None,
+    )
+    # Attachment signalled only by Content-Disposition (no Content-Type name).
+    disposition_only = (
+        b"APPLICATION",
+        b"PDF",
+        None,
+        None,
+        None,
+        b"BASE64",
+        400,
+        None,
+        (b"ATTACHMENT", (b"FILENAME", b"a.pdf")),
+        None,
+        None,
+    )
+    # md5 slot omitted by the server: disposition moves to index 7.
+    no_md5 = (
+        b"APPLICATION",
+        b"PDF",
+        None,
+        None,
+        None,
+        b"BASE64",
+        400,
+        (b"ATTACHMENT", (b"FILENAME", b"a.pdf")),
     )
     assert parser.bodystructure_has_attachment((leaf_text, leaf_pdf, b"MIXED")) is True
     assert (
@@ -98,3 +126,5 @@ def test_bodystructure_detection():
         is False
     )
     assert parser.bodystructure_has_attachment((leaf_text, b"ALTERNATIVE")) is False
+    assert parser.bodystructure_has_attachment(disposition_only) is True
+    assert parser.bodystructure_has_attachment(no_md5) is True

@@ -17,7 +17,6 @@ from email.parser import BytesParser
 from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import quote
 
 import nh3
 
@@ -345,6 +344,23 @@ def _param_value(params: Any, key: bytes) -> bytes | None:
     return None
 
 
+def _find_disposition(part: Any) -> Any:
+    """Locate the Content-Disposition field of a single-part BODYSTRUCTURE.
+
+    RFC 3501 puts it at index 8 (after md5), but some servers omit the md5 slot,
+    so scan the extension fields for an attachment/inline tuple instead of
+    trusting a fixed index.
+    """
+    for candidate in part[7:]:
+        if not isinstance(candidate, (tuple, list)) or not candidate:
+            continue
+        kind = candidate[0]
+        text = kind.decode("ascii", "ignore") if isinstance(kind, bytes) else str(kind)
+        if text.strip().lower() in {"attachment", "inline"}:
+            return candidate
+    return None
+
+
 def _scan_bodystructure(part: Any) -> bool:
     if not isinstance(part, (tuple, list)) or not part:
         return False
@@ -368,7 +384,7 @@ def _scan_bodystructure(part: Any) -> bool:
         )
     params = part[2] if len(part) > 2 else None
     filename = _param_value(params, b"name")
-    disposition = part[9] if len(part) > 9 else None
+    disposition = _find_disposition(part)
     disp_type = None
     disp_params = None
     if isinstance(disposition, (tuple, list)) and disposition:
@@ -446,24 +462,6 @@ def _safe_filename(name: str | None, fallback: str) -> str:
     name = name.replace("\\", "/").split("/")[-1]
     name = re.sub(r"[\x00-\x1f\x7f<>:\"|?*]+", "_", name).strip(" .")
     return name[:240] or fallback
-
-
-def _data_url(content_type: str, data: bytes) -> str:
-    return f"data:{content_type};base64,{base64.b64encode(data).decode('ascii')}"
-
-
-def _replace_cid(html: str, cid: str, data_url: str) -> str:
-    variants = {cid, quote(cid, safe=""), quote(cid, safe="@"), cid.replace("@", "%40")}
-    for variant in variants:
-        if not variant:
-            continue
-        html = re.sub(
-            r"cid:" + re.escape(variant),
-            lambda _match: data_url,
-            html,
-            flags=re.IGNORECASE,
-        )
-    return html
 
 
 ALLOWED_TAGS = {
@@ -649,6 +647,7 @@ class ParsedBody:
     body_html: str | None
     body_text: str
     attachments: list[dict[str, Any]] = field(default_factory=list)
+    inline_images: list[dict[str, Any]] = field(default_factory=list)
     snippet: str = ""
     remote_images: bool = False
     has_attachments: bool = False
@@ -741,7 +740,7 @@ def parse_raw_message(raw: bytes) -> ParsedBody:
     html_candidates: list[str] = []
     plain_candidates: list[str] = []
     attachments: list[dict[str, Any]] = []
-    inline_images: dict[str, str] = {}
+    inline_images: list[dict[str, Any]] = []
     attachment_index = 0
 
     for info in iter_mime_parts(message):
@@ -757,8 +756,18 @@ def parse_raw_message(raw: bytes) -> ParsedBody:
         is_inline_image = content_type.startswith("image/") and bool(cid)
         if is_inline_image:
             data = _part_payload(part)
-            if data and len(data) <= 5 * 1024 * 1024:
-                inline_images[cid] = _data_url(content_type, data)
+            if data:
+                # Keep the cid reference in the HTML and hand the bytes to the
+                # caller, which stores them on disk next to the raw message.
+                inline_images.append(
+                    {
+                        "part": info.number,
+                        "cid": cid,
+                        "content_type": content_type,
+                        "size": len(data),
+                        "data": data,
+                    }
+                )
             continue
         if filename or disposition == "attachment" or content_type == "message/rfc822":
             attachment_index += 1
@@ -784,8 +793,6 @@ def parse_raw_message(raw: bytes) -> ParsedBody:
         (candidate for candidate in html_candidates if candidate.strip()), ""
     )
     if html_body:
-        for cid, data_url in inline_images.items():
-            html_body = _replace_cid(html_body, cid, data_url)
         remote_images = bool(
             REMOTE_IMG_RE.search(html_body) or REMOTE_CSS_URL_RE.search(html_body)
         )
@@ -804,10 +811,36 @@ def parse_raw_message(raw: bytes) -> ParsedBody:
         body_html=body_html,
         body_text=body_text,
         attachments=attachments,
+        inline_images=inline_images,
         snippet=snippet,
         remote_images=remote_images,
         has_attachments=bool(attachments),
     )
+
+
+def _part_at(raw: bytes, part_number: str) -> Message | None:
+    """Return the MIME part with the given IMAP part number, if present."""
+    message = BytesParser(policy=policy.default).parsebytes(raw)
+    for info in iter_mime_parts(message):
+        if info.number == part_number:
+            return info.part
+    return None
+
+
+def attachment_payload(raw: bytes, part_number: str) -> bytes:
+    """Extract one attachment by its IMAP part number without rebuilding the
+    full attachment list. Falls back to the whole-message parse result."""
+    part = _part_at(raw, part_number)
+    if part is None:
+        raise IndexError("附件不存在")
+    return _part_payload(part)
+
+
+def inline_payload(raw: bytes, part_number: str) -> bytes:
+    part = _part_at(raw, part_number)
+    if part is None:
+        raise IndexError("内嵌图片不存在")
+    return _part_payload(part)
 
 
 def attachment_from_raw(raw: bytes, index: int) -> tuple[dict[str, Any], bytes]:

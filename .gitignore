@@ -18,4 +18,6 @@ _enumwin.ps1
 _closewin.ps1
 build*.log
 *.log
+*.lnk
+dsh-logs/
 .DS_Store

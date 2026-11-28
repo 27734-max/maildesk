@@ -16,6 +16,9 @@ hiddenimports = [
     "webview.platforms.edgechromium",
     "clr_loader",
     "pythonnet",
+    "pystray",
+    "PIL.Image",
+    "PIL.IcoImagePlugin",
 ]
 for package in ("uvicorn", "webview", "imapclient"):
     try:

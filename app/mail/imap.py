@@ -3,7 +3,7 @@ from __future__ import annotations
 import imaplib
 import socket
 import ssl
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -342,12 +342,49 @@ def select_folder(client: IMAPClient, folder: str, readonly: bool) -> int:
         return 0
 
 
-def search_all_uids(client: IMAPClient) -> list[int]:
+def _search_uids(client: IMAPClient, criteria: list[Any], context: str) -> list[int]:
     try:
-        result = client.search(["ALL"])
+        result = client.search(criteria)
     except (IMAPClientError, imaplib.IMAP4.error, OSError) as exc:
-        raise friendly_imap_error(exc, "检索邮件") from exc
+        raise friendly_imap_error(exc, context) from exc
     return sorted(int(uid) for uid in result)
+
+
+def search_all_uids(client: IMAPClient) -> list[int]:
+    """Only used for the first sync of a folder; incremental syncs use ranges."""
+    return _search_uids(client, ["ALL"], "检索邮件")
+
+
+def search_new_uids(client: IMAPClient, after_uid: int) -> list[int]:
+    """UIDs newer than the newest cached message."""
+    after_uid = max(0, int(after_uid))
+    uids = _search_uids(client, ["UID", f"{after_uid + 1}:*"], "检索新邮件")
+    # `n:*` may still include the highest UID when the folder ends there.
+    return [uid for uid in uids if uid > after_uid]
+
+
+def search_older_uids(client: IMAPClient, before_uid: int) -> list[int]:
+    """UIDs older than the oldest cached message."""
+    before_uid = int(before_uid)
+    if before_uid <= 1:
+        return []
+    uids = _search_uids(client, ["UID", f"1:{before_uid - 1}"], "检索历史邮件")
+    return [uid for uid in uids if uid < before_uid]
+
+
+def message_count(client: IMAPClient, folder: str) -> int | None:
+    """Cheap MESSAGES count for the folder, used to decide `has_more`."""
+    try:
+        status = client.folder_status(folder, ["MESSAGES"])
+    except (IMAPClientError, imaplib.IMAP4.error, OSError):
+        return None
+    value = None
+    if isinstance(status, dict):
+        value = status.get(b"MESSAGES", status.get("MESSAGES"))
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _find_value(item: dict[Any, Any], prefix: bytes) -> Any:
@@ -453,18 +490,57 @@ def get_raw_message(client: IMAPClient, uid: int) -> tuple[bytes, list[str]]:
     return _fetch_raw(client, uid)
 
 
-def add_flags(client: IMAPClient, uid: int, flags: list[str]) -> None:
-    try:
-        client.add_flags([uid], flags, silent=True)
-    except (IMAPClientError, imaplib.IMAP4.error, OSError) as exc:
-        raise friendly_imap_error(exc, "更新邮件状态") from exc
+def _uid_list(uids: int | Iterable[int]) -> list[int]:
+    if isinstance(uids, int):
+        return [uids]
+    result: list[int] = []
+    for uid in uids:
+        result.append(int(uid))
+    return result
 
 
-def remove_flags(client: IMAPClient, uid: int, flags: list[str]) -> None:
-    try:
-        client.remove_flags([uid], flags, silent=True)
-    except (IMAPClientError, imaplib.IMAP4.error, OSError) as exc:
-        raise friendly_imap_error(exc, "更新邮件状态") from exc
+def add_flags(client: IMAPClient, uids: int | Iterable[int], flags: list[str]) -> None:
+    batch = _uid_list(uids)
+    for start in range(0, len(batch), 200):
+        chunk = batch[start : start + 200]
+        if not chunk:
+            continue
+        try:
+            client.add_flags(chunk, flags, silent=True)
+        except (IMAPClientError, imaplib.IMAP4.error, OSError) as exc:
+            raise friendly_imap_error(exc, "更新邮件状态") from exc
+
+
+def remove_flags(
+    client: IMAPClient, uids: int | Iterable[int], flags: list[str]
+) -> None:
+    batch = _uid_list(uids)
+    for start in range(0, len(batch), 200):
+        chunk = batch[start : start + 200]
+        if not chunk:
+            continue
+        try:
+            client.remove_flags(chunk, flags, silent=True)
+        except (IMAPClientError, imaplib.IMAP4.error, OSError) as exc:
+            raise friendly_imap_error(exc, "更新邮件状态") from exc
+
+
+def fetch_flags(client: IMAPClient, uids: list[int]) -> dict[int, list[str]]:
+    """Fetch only FLAGS for the given UIDs; much cheaper than envelopes."""
+    result: dict[int, list[str]] = {}
+    for start in range(0, len(uids), 200):
+        batch = uids[start : start + 200]
+        if not batch:
+            continue
+        try:
+            data = client.fetch(batch, ["FLAGS"])
+        except (IMAPClientError, imaplib.IMAP4.error, OSError) as exc:
+            raise friendly_imap_error(exc, "刷新邮件状态") from exc
+        for uid, item in data.items():
+            result[int(uid)] = [
+                _flag_text(flag) for flag in (item.get(b"FLAGS") or ())
+            ]
+    return result
 
 
 def append_to_folder(

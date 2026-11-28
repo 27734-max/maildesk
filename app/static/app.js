@@ -48,6 +48,7 @@
   let searchTimer = null;
   let autoSyncTimer = null;
   let previousFocus = null;
+  let eventsBound = false;
 
   const PROVIDER_ORDER = ['gmail', 'outlook', 'qq', '163', '126', 'icloud', 'custom'];
   const FOLDER_ORDER = ['inbox', 'flagged', 'drafts', 'sent', 'archive', 'all', 'junk', 'trash'];
@@ -840,16 +841,18 @@
 
   async function loadFolders(options = {}) {
     const account = accountById(state.selectedAccountId);
-    if (!account) return;
+    if (!account) return false;
     const epoch = state.accountEpoch;
     try {
       const result = await api(`/api/accounts/${encodeURIComponent(account.id)}/folders${options.refresh ? '?refresh=true' : ''}`);
-      if (epoch !== state.accountEpoch) return;
+      if (epoch !== state.accountEpoch) return false;
       state.folders = result.folders || [];
       renderSidebar({ preserveScroll: true });
+      return true;
     } catch (error) {
-      if (epoch !== state.accountEpoch) return;
+      if (epoch !== state.accountEpoch) return false;
       toast(error.message, 'error', error.hint);
+      return false;
     }
   }
 
@@ -935,7 +938,8 @@
     if (state.syncing) return;
     setButtonLoading(button, true, '读取中…');
     try {
-      await loadFolders({ refresh: true });
+      const refreshed = await loadFolders({ refresh: true });
+      if (!refreshed) return;
       const exists = state.folders.some((folder) => folder.name === state.folder && folder.selectable);
       if (!exists) {
         const fallback = state.folders.find((folder) => folder.special_use === 'inbox') || state.folders.find((folder) => folder.selectable);
@@ -1089,6 +1093,68 @@
   // List toolbar and messages
   // ------------------------------------------------------------------
 
+  function openMarkAllReadConfirm() {
+    const folder = state.folders.find((item) => item.name === state.folder);
+    const scope = isUnified()
+      ? '所有邮箱的收件箱'
+      : `「${folderDisplayName(folder || { name: state.folder })}」`;
+    createModal({
+      kicker: '批量操作',
+      title: '全部标记为已读',
+      sub: `把${scope}中的所有未读邮件标记为已读。`,
+      bodyHtml: `<p class="modal-note">已读状态会同步到邮件服务器，其他设备也会显示为已读；这个操作不能一键撤销。</p>`,
+      footerHtml: `
+        <div class="footer-left">${icon('shield')}仅影响已同步的邮件</div>
+        <button class="button" type="button" data-action="close-modal">取消</button>
+        <button class="button primary" type="button" data-action="confirm-mark-all-read" id="confirmMarkAllRead">${icon('check')}全部已读</button>`,
+    });
+  }
+
+  async function performMarkAllRead(button) {
+    const unified = isUnified();
+    const folder = unified ? 'INBOX' : state.folder;
+    const accountId = state.selectedAccountId;
+    const accountEpoch = state.accountEpoch;
+    const folderEpoch = state.folderEpoch;
+    if (!unified && !accountId) return;
+    setButtonLoading(button, true, '标记中…');
+    try {
+      const result = unified
+        ? await api('/api/inbox/read-all', { method: 'POST', body: {} })
+        : await api(`/api/accounts/${encodeURIComponent(accountId)}/read-all`, {
+          method: 'POST',
+          body: { folder },
+        });
+      closeModal();
+      if (accountEpoch !== state.accountEpoch) return;
+      if (!unified && folderEpoch !== state.folderEpoch) return;
+      state.messages.forEach((message) => {
+        const inScope = unified ? message.folder === 'INBOX' : message.folder === folder;
+        if (!inScope || message.is_seen) return;
+        message.is_seen = true;
+        message.flags = Array.from(new Set([...(message.flags || []), '\\Seen']));
+      });
+      applyBootstrapData(await api('/api/bootstrap'));
+      if (!unified) await loadFolders();
+      else renderSidebar({ preserveScroll: true });
+      if (state.filter === 'unread' && !state.query) {
+        await loadMessages({ preserveScroll: true });
+      } else {
+        renderMessageList({ preserveScroll: true });
+        updateListCount();
+      }
+      const marked = Number(result.marked || 0);
+      if (marked > 0) toast(`已把 ${marked} 封邮件标记为已读`, 'success');
+      else toast('这里没有未读邮件', 'info');
+      if (Array.isArray(result.warnings) && result.warnings.length) {
+        toast('部分邮箱未能同步已读状态', 'warn', result.warnings.join('；'));
+      }
+    } catch (error) {
+      setButtonLoading(button, false);
+      throw error;
+    }
+  }
+
   function renderListToolbar() {
     const account = accountById(state.selectedAccountId);
     const toolbar = $('#listToolbar');
@@ -1107,6 +1173,9 @@
           <span class="count" id="listCount"></span>
         </div>
         <div class="list-actions">
+          <button class="icon-button" type="button" data-action="mark-all-read" title="全部标记为已读" aria-label="全部标记为已读" id="markAllReadButton">
+            ${icon('check')}
+          </button>
           <button class="icon-button" type="button" data-action="sync-current" title="同步新邮件" aria-label="同步新邮件" id="listRefreshButton">
             ${icon('refresh')}
           </button>
@@ -1431,11 +1500,17 @@
       const wasUnread = !message.is_seen;
       if (wasUnread) markLocalRead(messageId);
       else {
-        state.messages = state.messages.map((msg) => (msg.id === messageId ? { ...msg, ...detail } : msg));
         renderRail();
         renderSidebar({ preserveScroll: true });
       }
-      renderMessageList({ preserveScroll: true });
+      // Keep the list row in sync in place instead of rebuilding every row.
+      Object.assign(message, {
+        is_flagged: Boolean(detail.is_flagged),
+        flags: detail.flags || message.flags,
+        has_attachments: Boolean(detail.has_attachments),
+        snippet: detail.snippet || message.snippet,
+      });
+      syncMessageRow(messageId);
       renderReader(detail);
       if (detail.flag_warning) toast(detail.flag_warning, 'warn');
       if (!options.keepScroll) {
@@ -1444,6 +1519,9 @@
       }
     } catch (error) {
       if (requestId !== state.openRequest) return;
+      // Do not leave the previously opened message as the active detail, or
+      // shortcuts like r/u would act on the wrong mail.
+      state.detail = null;
       if (error.code === 'message_not_found' || error.code === 'message_gone') {
         state.messages = state.messages.filter((msg) => msg.id !== messageId);
         renderMessageList({ preserveScroll: true });
@@ -1484,6 +1562,36 @@
     renderRail();
     renderSidebar({ preserveScroll: true });
     updateDocumentTitle();
+  }
+
+  function syncStarButtons(messageId) {
+    const message = state.messages.find((item) => item.id === messageId)
+      || (state.detail && state.detail.id === messageId ? state.detail : null);
+    if (!message) return;
+    const flagged = Boolean(message.is_flagged);
+    const buttons = $$(`.item-star[data-id="${CSS.escape(messageId)}"], .toolbar-button[data-action="toggle-star"][data-id="${CSS.escape(messageId)}"]`);
+    const label = flagged ? '取消星标' : '添加星标';
+    buttons.forEach((button) => {
+      button.classList.toggle('is-starred', flagged);
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.innerHTML = icon(flagged ? 'star-filled' : 'star');
+    });
+  }
+
+  function syncMessageRow(messageId) {
+    const message = state.messages.find((item) => item.id === messageId);
+    const row = $(`.message-item[data-id="${CSS.escape(messageId)}"]`);
+    if (!message || !row) return;
+    row.classList.toggle('unread', !message.is_seen);
+    const dot = $('.unread-dot', row);
+    if (message.is_seen) {
+      if (dot) dot.remove();
+    } else if (!dot) {
+      const subjectRow = $('.message-subject-row', row);
+      if (subjectRow) subjectRow.insertAdjacentHTML('afterbegin', '<span class="unread-dot" aria-label="未读"></span>');
+    }
+    syncStarButtons(messageId);
   }
 
   function renderReader(detail, options = {}) {
@@ -1575,7 +1683,7 @@
           </div>
           ${remoteBanner}
           <div class="email-frame-wrap">
-            <iframe class="email-frame" id="emailFrame" title="邮件正文" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>
+            <iframe class="email-frame" id="emailFrame" title="邮件正文" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>
           </div>
           ${attachments ? `<div class="attachments-block">
             <div class="attachments-heading">${icon('paperclip')}${detail.attachments.length} 个附件</div>
@@ -1587,10 +1695,9 @@
 
     const frame = $('#emailFrame');
     if (frame) {
-      frame.addEventListener('load', () => resizeEmailFrame(frame));
-      frame.srcdoc = buildEmailDocument(detail, allowRemote);
-      setTimeout(() => resizeEmailFrame(frame), 120);
-      setTimeout(() => resizeEmailFrame(frame), 600);
+      // The body is served by its own endpoint so it carries a dedicated CSP
+      // header; the sandboxed frame reports its height via postMessage.
+      frame.src = emailFrameUrl(detail, allowRemote);
     }
     if (previousScroll) {
       const nextScroller = $('.reader-scroll', reader);
@@ -1598,71 +1705,17 @@
     }
   }
 
-  function buildEmailDocument(detail, allowRemote) {
-    const bodyContent = detail.body_html
-      ? detail.body_html
-      : `<pre class="plain-body">${esc(detail.body_text || '（无正文）')}</pre>`;
-    const csp = allowRemote
-      ? "default-src 'none'; img-src data: cid: http: https:; style-src 'unsafe-inline'; font-src data: http: https:; media-src data: http: https:;"
-      : "default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; font-src data:; media-src data:;";
-    return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="${csp}">
-<meta name="referrer" content="no-referrer">
-<base target="_blank">
-<style>
-  :root { color-scheme: light; }
-  * { box-sizing: border-box; }
-  html { background: transparent; }
-  body {
-    margin: 0; padding: 0 2px 12px;
-    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
-    font-size: 15px; line-height: 1.72; color: #26332d;
-    word-wrap: break-word; overflow-wrap: anywhere;
-    -webkit-font-smoothing: antialiased;
-  }
-  img { max-width: 100% !important; height: auto !important; border: 0; }
-  table { max-width: 100% !important; border-collapse: collapse; }
-  td, th { max-width: 100%; }
-  a { color: #0e6b5b; text-decoration: underline; text-underline-offset: 2px; }
-  a:hover { color: #094f43; }
-  blockquote {
-    margin: 0 0 12px; padding: 2px 0 2px 14px;
-    border-left: 2.5px solid #d8d2c6; color: #68746d;
-  }
-  pre, code { font-family: "Cascadia Code", Consolas, "Courier New", monospace; font-size: 12.5px; }
-  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f7f4ec; padding: 12px 14px; border-radius: 8px; }
-  .plain-body { margin: 0; padding: 0; background: transparent; border-radius: 0; font-family: inherit; font-size: 15px; line-height: 1.8; }
-  hr { border: 0; border-top: 1px solid #e7e1d5; margin: 18px 0; }
-  h1, h2, h3, h4 { line-height: 1.4; color: #1f2c26; }
-  h1 { font-size: 24px; } h2 { font-size: 20px; } h3 { font-size: 17px; }
-  p { margin-top: 0; }
-  ::selection { background: #cfe6dc; }
-</style>
-</head>
-<body dir="auto">${bodyContent}</body>
-</html>`;
+  function emailFrameUrl(detail, allowRemote) {
+    const base = detail.body_url
+      || `/api/messages/${encodeURIComponent(detail.id)}/body`;
+    if (!allowRemote) return base;
+    return `${base}${base.includes('?') ? '&' : '?'}remote=1`;
   }
 
-  function resizeEmailFrame(frame) {
+  function applyFrameHeight(frame, height) {
     if (!frame) return;
-    try {
-      const doc = frame.contentDocument;
-      if (!doc || !doc.body) return;
-      const height = Math.max(doc.body.scrollHeight, doc.documentElement ? doc.documentElement.scrollHeight : 0, 160);
-      frame.style.height = `${Math.min(height + 4, 30000)}px`;
-    } catch {
-      // Fallback if the browser blocks same-origin access to the srcdoc document.
-      frame.style.height = '620px';
-    }
-  }
-
-  function resizeAllEmailFrames() {
-    const frame = $('#emailFrame');
-    if (frame) resizeEmailFrame(frame);
+    const value = Math.max(160, Math.min(30000, Number(height) || 0));
+    frame.style.height = `${value}px`;
   }
 
   async function toggleStar(messageId) {
@@ -1672,27 +1725,28 @@
     const next = !message.is_flagged;
     message.is_flagged = next;
     if (state.detail && state.detail.id === messageId) state.detail.is_flagged = next;
-    renderMessageList({ preserveScroll: true });
-    if (state.detail && state.detail.id === messageId) renderReader(state.detail, { preserveScroll: true });
+    // Update just the two star buttons; re-rendering the reader would reload
+    // the message iframe (and any remote images) on every toggle.
+    syncStarButtons(messageId);
     try {
       const result = await api(`/api/messages/${encodeURIComponent(messageId)}/flags`, {
         method: 'POST',
         body: { flagged: next },
       });
       const updated = result.message;
-      state.messages = state.messages.map((item) => (item.id === messageId ? { ...item, is_flagged: updated.is_flagged } : item));
+      message.is_flagged = Boolean(updated.is_flagged);
+      message.flags = updated.flags || message.flags;
       if (state.detail && state.detail.id === messageId) {
-        state.detail = { ...state.detail, is_flagged: updated.is_flagged };
-        renderReader(state.detail, { preserveScroll: true });
+        state.detail.is_flagged = Boolean(updated.is_flagged);
+        state.detail.flags = updated.flags || state.detail.flags;
       }
-      renderMessageList({ preserveScroll: true });
+      syncStarButtons(messageId);
     } catch (error) {
       message.is_flagged = !next;
       if (state.detail && state.detail.id === messageId) {
         state.detail.is_flagged = !next;
-        renderReader(state.detail, { preserveScroll: true });
       }
-      renderMessageList({ preserveScroll: true });
+      syncStarButtons(messageId);
       toast(error.message, 'error', error.hint);
     }
   }
@@ -1704,11 +1758,8 @@
         body: { seen: false },
       });
       markLocalUnread(messageId);
-      if (state.detail && state.detail.id === messageId) {
-        state.detail.is_seen = false;
-        renderReader(state.detail, { preserveScroll: true });
-      }
-      renderMessageList({ preserveScroll: true });
+      if (state.detail && state.detail.id === messageId) state.detail.is_seen = false;
+      syncMessageRow(messageId);
       toast('已标为未读', 'success');
     } catch (error) {
       toast(error.message, 'error', error.hint);
@@ -1898,7 +1949,8 @@
   function startBackgroundSync() {
     if (autoSyncTimer) clearInterval(autoSyncTimer);
     autoSyncTimer = setInterval(async () => {
-      if (document.hidden || !state.selectedAccountId || !state.folder) return;
+      // Keep syncing while the window is hidden in the system tray.
+      if (!state.selectedAccountId || !state.folder) return;
       if (activeModal || state.syncing) return;
       if (state.accounts.length) await syncCurrentFolder({ silent: true });
     }, 4 * 60 * 1000);
@@ -1920,15 +1972,8 @@
     return detail.from || [];
   }
 
-  function stripHtmlText(html) {
-    if (!html) return '';
-    const temp = document.createElement('div');
-    temp.innerHTML = html;
-    return temp.textContent || '';
-  }
-
   function quotedText(detail) {
-    const body = String(detail.body_text || stripHtmlText(detail.body_html) || '').trim();
+    const body = String(detail.body_text || '').trim();
     const truncated = body.length > 18000 ? `${body.slice(0, 18000)}\n…（引用内容过长，已截断）` : body;
     return truncated.split('\n').map((line) => `> ${line}`).join('\n');
   }
@@ -1977,7 +2022,7 @@
           detail.cc && detail.cc.length ? `抄送: ${addressList(detail.cc)}` : '',
           `主题: ${detail.subject || ''}`,
           '',
-          String(detail.body_text || stripHtmlText(detail.body_html) || '').slice(0, 30000),
+          String(detail.body_text || '').slice(0, 30000),
         ].filter((line) => line !== '').join('\n');
         bodyValue = `\n\n${header}`;
       }
@@ -2110,7 +2155,7 @@
   }
 
   async function sendCompose() {
-    if (!activeCompose) return;
+    if (!activeCompose || activeCompose.sending) return;
     const to = $('#composeTo') ? $('#composeTo').value.trim() : '';
     const cc = $('#composeCc') ? $('#composeCc').value.trim() : '';
     const bcc = $('#composeBcc') ? $('#composeBcc').value.trim() : '';
@@ -2125,6 +2170,7 @@
       return;
     }
     clearComposeError();
+    activeCompose.sending = true;
     const button = $('#composeSend');
     setButtonLoading(button, true, '正在发送…');
     try {
@@ -2147,6 +2193,8 @@
     } catch (error) {
       showComposeError(`${error.message}${error.hint ? `\n${error.hint}` : ''}`);
       setButtonLoading(button, false);
+    } finally {
+      if (activeCompose) activeCompose.sending = false;
     }
   }
 
@@ -3037,22 +3085,23 @@
 
   async function testSettings(button) {
     if (!activeSettings) return;
+    const accountId = activeSettings.accountId;
     const resultEl = $('#settingsTestResult');
     if (resultEl) resultEl.innerHTML = `<span class="spinner"></span>正在验证 IMAP 与 SMTP…`;
     setButtonLoading(button, true, '验证中…');
     try {
-      const result = await api(`/api/accounts/${encodeURIComponent(activeSettings.accountId)}/test`, { method: 'POST' });
-      if (result.account) updateAccountConnection(activeSettings.accountId, { account: result.account });
+      const result = await api(`/api/accounts/${encodeURIComponent(accountId)}/test`, { method: 'POST' });
+      updateAccountConnection(accountId, result.account ? { account: result.account } : {});
       renderRail();
       renderSidebar({ preserveScroll: true });
-      if (resultEl) resultEl.innerHTML = `<span class="dot-ok"></span>连接正常，文件夹列表已更新`;
+      if (resultEl && resultEl.isConnected) resultEl.innerHTML = `<span class="dot-ok"></span>连接正常，文件夹列表已更新`;
       toast('IMAP 与 SMTP 连接测试通过', 'success');
       await loadFolders({ refresh: true });
     } catch (error) {
-      updateAccountConnection(activeSettings.accountId, { error });
+      updateAccountConnection(accountId, { error });
       renderRail();
       renderSidebar({ preserveScroll: true });
-      if (resultEl) resultEl.innerHTML = `<span class="dot-err"></span>${esc(error.message)}`;
+      if (resultEl && resultEl.isConnected) resultEl.innerHTML = `<span class="dot-err"></span>${esc(error.message)}`;
       toast(error.message, 'error', error.hint);
     } finally {
       setButtonLoading(button, false);
@@ -3191,6 +3240,12 @@
         break;
       case 'sync-current':
         await syncCurrentFolder();
+        break;
+      case 'mark-all-read':
+        openMarkAllReadConfirm();
+        break;
+      case 'confirm-mark-all-read':
+        await performMarkAllRead(element);
         break;
       case 'check-account-status':
         await checkAccountStatus(element.dataset.id, element);
@@ -3381,6 +3436,8 @@
   // ------------------------------------------------------------------
 
   function bindGlobalEvents() {
+    if (eventsBound) return;
+    eventsBound = true;
     document.addEventListener('click', async (event) => {
       const actionElement = event.target instanceof Element ? event.target.closest('[data-action]') : null;
       if (!actionElement) return;
@@ -3454,6 +3511,9 @@
         return;
       }
       if (typing) return;
+      // Single-key shortcuts must not swallow browser/OS chords such as
+      // Ctrl+R (reload), Ctrl+N or Ctrl+U.
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.key === '/') {
         event.preventDefault();
         const input = $('#mailSearch');
@@ -3475,14 +3535,22 @@
 
     document.addEventListener('keydown', async (event) => {
       if (event.key !== 'Enter' && event.key !== ' ') return;
-      const item = event.target instanceof Element ? event.target.closest('.message-item') : null;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      // Nested controls (star button, links) keep their own keyboard handling.
+      if (target.closest('button, a, input, textarea, select, [contenteditable="true"]')) return;
+      const item = target.closest('.message-item');
       if (!item) return;
       event.preventDefault();
       await openMessage(item.dataset.id);
     });
 
-    window.addEventListener('resize', () => {
-      resizeAllEmailFrames();
+    window.addEventListener('message', (event) => {
+      const payload = event.data;
+      if (!payload || payload.type !== 'maildesk-height') return;
+      const frame = $('#emailFrame');
+      if (!frame || event.source !== frame.contentWindow) return;
+      applyFrameHeight(frame, payload.height);
     });
 
     window.addEventListener('beforeunload', () => {

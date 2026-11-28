@@ -1861,6 +1861,7 @@ svg.icon {
 }
 .modal-footer .footer-left { margin-right: auto; color: var(--muted); font-size: 10.5px; display: flex; align-items: center; gap: 6px; }
 .modal-footer .footer-left .icon { width: 13px; height: 13px; color: var(--accent); }
+.modal-note { margin: 2px 0 0; color: #5c6b64; font-size: 12.5px; line-height: 1.7; }
 
 /* Buttons and forms */
 
