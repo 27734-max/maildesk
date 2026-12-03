@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import logging
+import mimetypes
 import re
 import secrets
 from contextlib import asynccontextmanager
@@ -11,7 +12,7 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -25,7 +26,7 @@ from app.config import (
     MICROSOFT_REDIRECT_URI,
     ensure_dirs,
 )
-from app.mail import oauth, service
+from app.mail import imap, oauth, service
 from app.mail.errors import MailError
 from app.mail.oauth import normalize_tenant
 from app.oauth_state import (
@@ -38,7 +39,12 @@ from app.oauth_state import (
 )
 from app.security import EncryptionError
 
+# Ensure Windows registry quirks (mapping .js to text/plain) never break native ES Modules.
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+
 logger = logging.getLogger("maildesk")
+_FILES_DEFAULT = File(default=None)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CALLBACK_PATHS = {
     "/api/oauth/google/callback",
@@ -69,6 +75,7 @@ class AccountCreateRequest(BaseModel):
     imap_host: str | None = None
     imap_port: int | None = None
     imap_ssl: bool | None = None
+    imap_security: str | None = None
     smtp_host: str | None = None
     smtp_port: int | None = None
     smtp_security: str | None = None
@@ -84,6 +91,7 @@ class AccountUpdateRequest(BaseModel):
     imap_host: str | None = None
     imap_port: int | None = None
     imap_ssl: bool | None = None
+    imap_security: str | None = None
     smtp_host: str | None = None
     smtp_port: int | None = None
     smtp_security: str | None = None
@@ -106,6 +114,21 @@ class OpenMessageRequest(BaseModel):
 class FlagsRequest(BaseModel):
     seen: bool | None = None
     flagged: bool | None = None
+
+
+class MoveMessageRequest(BaseModel):
+    folder: str
+
+
+class DeleteMessageRequest(BaseModel):
+    permanent: bool = False
+
+
+class TrayStateRequest(BaseModel):
+    unread: int = 0
+    new_messages: int = 0
+    latest_subject: str | None = None
+    latest_sender: str | None = None
 
 
 class OAuthStartRequest(BaseModel):
@@ -211,7 +234,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
             response.headers["X-Frame-Options"] = "DENY"
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data: https: http:; font-src 'self' data:; "
+                "img-src 'self' data:; font-src 'self' data:; "
                 "connect-src 'self'; frame-src 'self' data: blob:; media-src 'self' data: blob:; "
                 "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
             )
@@ -304,7 +327,10 @@ def create_app(*, testing: bool = False) -> FastAPI:
         ensure_dirs()
         db.init_db()
         logger.info("MailDesk %s started; data directory ready.", APP_VERSION)
-        yield
+        try:
+            yield
+        finally:
+            imap.close_all_connections()
 
     app = FastAPI(
         title="MailDesk",
@@ -316,6 +342,9 @@ def create_app(*, testing: bool = False) -> FastAPI:
     )
     app.state.token = token
     app.state.testing = testing
+    app.state.wake_callback = None
+    app.state.tray_status_callback = None
+    app.state.pending_desktop_actions = []
     app.add_middleware(SecurityMiddleware, token=token, testing=testing)
 
     @app.exception_handler(MailError)
@@ -350,7 +379,7 @@ def create_app(*, testing: bool = False) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("Unhandled error on %s: %s", request.url.path, exc)
+        logger.error("Unhandled error on %s", request.url.path, exc_info=exc)
         return JSONResponse(
             {
                 "detail": "应用遇到了意外错误。",
@@ -367,6 +396,23 @@ def create_app(*, testing: bool = False) -> FastAPI:
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
         return {"ok": True, "app": "MailDesk", "version": APP_VERSION}
+
+    @app.post("/desktop/wake")
+    def desktop_wake(request: Request) -> JSONResponse:
+        if request.headers.get("x-maildesk-wake") != "1":
+            return JSONResponse(
+                {"detail": "缺少唤醒标识。", "code": "forbidden_wake"},
+                status_code=403,
+            )
+        callback = getattr(app.state, "wake_callback", None)
+        if callable(callback):
+            try:
+                callback()
+                return JSONResponse({"ok": True, "woken": True})
+            except Exception:
+                logger.exception("Desktop wake callback failed")
+                return JSONResponse({"ok": False, "woken": False}, status_code=500)
+        return JSONResponse({"ok": True, "woken": False})
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
@@ -387,6 +433,41 @@ def create_app(*, testing: bool = False) -> FastAPI:
     @app.get("/api/bootstrap")
     def bootstrap() -> dict[str, Any]:
         return service.bootstrap()
+
+    @app.get("/api/cache/stats")
+    def cache_stats() -> dict[str, Any]:
+        return service.cache_stats()
+
+    @app.post("/api/cache/clear")
+    def cache_clear() -> dict[str, Any]:
+        return service.clear_body_cache()
+
+    @app.post("/api/desktop/tray-state")
+    def desktop_tray_state(payload: TrayStateRequest) -> dict[str, Any]:
+        callback = getattr(app.state, "tray_status_callback", None)
+        notified = False
+        if callable(callback):
+            try:
+                notified = bool(
+                    callback(
+                        max(0, int(payload.unread)),
+                        max(0, int(payload.new_messages)),
+                        (payload.latest_subject or "").strip(),
+                        (payload.latest_sender or "").strip(),
+                    )
+                )
+            except Exception:
+                logger.debug("Desktop tray status callback failed", exc_info=True)
+        return {"ok": True, "notified": notified}
+
+    @app.get("/api/desktop/actions")
+    def desktop_actions() -> dict[str, Any]:
+        pending = getattr(app.state, "pending_desktop_actions", None)
+        if not isinstance(pending, list) or not pending:
+            return {"actions": []}
+        actions = list(pending)
+        pending.clear()
+        return {"actions": actions}
 
     # ------------------------------------------------------------------
     # Accounts
@@ -498,13 +579,38 @@ def create_app(*, testing: bool = False) -> FastAPI:
             )
         }
 
+    @app.post("/api/messages/{message_id}/move")
+    def move_message(message_id: str, payload: MoveMessageRequest) -> dict[str, Any]:
+        return service.move_message(message_id, payload.folder)
+
+    @app.post("/api/messages/{message_id}/archive")
+    def archive_message(message_id: str) -> dict[str, Any]:
+        return service.archive_message(message_id)
+
+    @app.post("/api/messages/{message_id}/delete")
+    def delete_message(
+        message_id: str, payload: DeleteMessageRequest | None = None
+    ) -> dict[str, Any]:
+        permanent = bool(payload.permanent) if payload else False
+        return service.delete_message(message_id, permanent=permanent)
+
     @app.get("/api/messages/{message_id}/body")
     def message_body(
-        message_id: str, remote: bool = Query(default=False)
+        message_id: str,
+        request: Request,
+        remote: bool = Query(default=False),
+        theme: str = Query(default="light"),
     ) -> HTMLResponse:
-        html, csp = service.email_document(message_id, allow_remote=remote)
+        host_header = (request.headers.get("host") or "").split(",", 1)[0].strip()
+        parent_origin = f"{request.url.scheme}://{host_header}" if host_header else None
+        doc_html, csp = service.email_document(
+            message_id,
+            allow_remote=remote,
+            parent_origin=parent_origin,
+            theme=theme,
+        )
         return HTMLResponse(
-            html,
+            doc_html,
             headers={
                 "Content-Security-Policy": csp,
                 "X-Content-Type-Options": "nosniff",
@@ -514,9 +620,9 @@ def create_app(*, testing: bool = False) -> FastAPI:
 
     @app.get("/api/messages/{message_id}/inline/{index}")
     def download_inline(message_id: str, index: int) -> Response:
-        content_type, data = service.get_inline(message_id, index)
-        return Response(
-            content=data,
+        content_type, path = service.get_inline_file(message_id, index)
+        return FileResponse(
+            path,
             media_type=content_type,
             headers={
                 # Render inside <img>, but never as a top-level document.
@@ -541,15 +647,22 @@ def create_app(*, testing: bool = False) -> FastAPI:
 
     @app.get("/api/messages/{message_id}/raw")
     def download_raw(message_id: str) -> Response:
-        data, filename = service.get_raw(message_id)
+        path, data, filename = service.get_raw_file(message_id)
         encoded = quote(filename, safe="")
+        headers = {
+            "Content-Disposition": f"attachment; filename=\"mail.eml\"; filename*=UTF-8''{encoded}",
+            "Cache-Control": "no-store",
+        }
+        if path is not None:
+            return FileResponse(
+                path,
+                media_type="message/rfc822",
+                headers=headers,
+            )
         return Response(
-            content=data,
+            content=data or b"",
             media_type="message/rfc822",
-            headers={
-                "Content-Disposition": f"attachment; filename=\"mail.eml\"; filename*=UTF-8''{encoded}",
-                "Cache-Control": "no-store",
-            },
+            headers=headers,
         )
 
     # ------------------------------------------------------------------
@@ -565,10 +678,30 @@ def create_app(*, testing: bool = False) -> FastAPI:
         subject: str = Form(default=""),
         text: str = Form(default=""),
         reply_to_message_id: str = Form(default=""),
-        attachments: list[UploadFile] | None = File(default=None),
+        forward_from_message_id: str = Form(default=""),
+        forward_attachment_indices: str = Form(default=""),
+        attachments: list[UploadFile] | None = _FILES_DEFAULT,
     ) -> dict[str, Any]:
         files = attachments or []
-        if len(files) > MAX_ATTACHMENTS:
+        forward_indices: list[int] = []
+        raw_indices = (forward_attachment_indices or "").strip()
+        if raw_indices:
+            for part in raw_indices.split(","):
+                token_str = part.strip()
+                if not token_str:
+                    continue
+                try:
+                    idx = int(token_str)
+                except ValueError as exc:
+                    raise MailError(
+                        "转发附件索引格式不正确。", code="invalid_forward_attachment"
+                    ) from exc
+                if idx < 0:
+                    raise MailError(
+                        "转发附件索引格式不正确。", code="invalid_forward_attachment"
+                    )
+                forward_indices.append(idx)
+        if len(files) + len(set(forward_indices)) > MAX_ATTACHMENTS:
             raise MailError(
                 f"附件最多 {MAX_ATTACHMENTS} 个。", code="too_many_attachments"
             )
@@ -598,8 +731,8 @@ def create_app(*, testing: bool = False) -> FastAPI:
             for upload in files:
                 try:
                     upload.file.close()
-                except Exception:
-                    pass
+                except OSError:
+                    logger.debug("Could not close uploaded attachment file", exc_info=True)
         result = service.send_email(
             account_id,
             to=to,
@@ -609,6 +742,8 @@ def create_app(*, testing: bool = False) -> FastAPI:
             text=text,
             attachments=prepared,
             reply_to_message_id=reply_to_message_id.strip() or None,
+            forward_from_message_id=forward_from_message_id.strip() or None,
+            forward_attachment_indices=forward_indices or None,
         )
         return result
 
@@ -768,8 +903,8 @@ def create_app(*, testing: bool = False) -> FastAPI:
         except EncryptionError as exc:
             complete_pending(state, error=str(exc))
             return _callback_page(title="授权未完成", message=str(exc), success=False)
-        except Exception as exc:
-            logger.exception("OAuth callback failed: %s", exc)
+        except Exception:
+            logger.exception("OAuth callback failed")
             complete_pending(state, error="连接邮箱时发生了意外错误，请稍后重试。")
             return _callback_page(
                 title="授权未完成",

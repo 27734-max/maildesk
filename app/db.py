@@ -92,8 +92,12 @@ CREATE INDEX IF NOT EXISTS idx_messages_folder_date
     ON messages(account_id, folder, date_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_account_date
     ON messages(account_id, date_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_unified_folder_date
+    ON messages(folder, date_ts DESC, uid DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(message_id);
 CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages(account_id, is_seen);
+CREATE INDEX IF NOT EXISTS idx_messages_unread_folder
+    ON messages(account_id, folder) WHERE is_seen = 0;
 CREATE INDEX IF NOT EXISTS idx_folders_account ON folders(account_id);
 
 CREATE TABLE IF NOT EXISTS oauth_clients (
@@ -171,6 +175,7 @@ END;
 def _ensure_columns(conn: sqlite3.Connection) -> None:
     """Additive migrations for data directories created by older versions."""
     wanted = {
+        "accounts": {"imap_security": "TEXT NOT NULL DEFAULT ''"},
         "folders": {"hidden": "INTEGER NOT NULL DEFAULT 0"},
         "messages": {"inline_json": "TEXT NOT NULL DEFAULT '[]'"},
     }
@@ -249,7 +254,8 @@ def list_accounts() -> list[dict[str, Any]]:
             SELECT a.*,
                    (SELECT COUNT(*) FROM messages m
                      JOIN folders f ON f.account_id = m.account_id AND f.name = m.folder
-                     WHERE m.account_id = a.id AND m.folder = 'INBOX'
+                     WHERE m.account_id = a.id
+                       AND (f.special_use = 'inbox' OR m.folder = 'INBOX' COLLATE NOCASE)
                        AND f.hidden = 0 AND m.is_seen = 0) AS inbox_unread,
                    (SELECT COUNT(*) FROM messages m
                      JOIN folders f ON f.account_id = m.account_id AND f.name = m.folder
@@ -277,7 +283,8 @@ def account_unread(account_id: str) -> dict[str, int]:
             SELECT
                 (SELECT COUNT(*) FROM messages m
                   JOIN folders f ON f.account_id = m.account_id AND f.name = m.folder
-                  WHERE m.account_id = ? AND m.folder = 'INBOX'
+                  WHERE m.account_id = ?
+                    AND (f.special_use = 'inbox' OR m.folder = 'INBOX' COLLATE NOCASE)
                     AND f.hidden = 0 AND m.is_seen = 0) AS inbox_unread,
                 (SELECT COUNT(*) FROM messages m
                   JOIN folders f ON f.account_id = m.account_id AND f.name = m.folder
@@ -304,14 +311,18 @@ def find_account_by_email(email: str) -> dict[str, Any] | None:
 def create_account(data: dict[str, Any]) -> dict[str, Any]:
     account_id = data.get("id") or uuid.uuid4().hex
     timestamp = now_iso()
+    imap_security = str(data.get("imap_security") or "").lower()
+    if imap_security not in {"ssl", "starttls", "none"}:
+        imap_security = "ssl" if data.get("imap_ssl", True) else "none"
+    imap_ssl = 1 if imap_security == "ssl" else 0
     with connection() as conn:
         conn.execute(
             """
             INSERT INTO accounts
                 (id, provider, email, display_name, color, auth_type, secret_enc,
-                 imap_host, imap_port, imap_ssl, smtp_host, smtp_port, smtp_security,
-                 username, signature, save_sent, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 imap_host, imap_port, imap_ssl, imap_security, smtp_host, smtp_port,
+                 smtp_security, username, signature, save_sent, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 account_id,
@@ -323,7 +334,8 @@ def create_account(data: dict[str, Any]) -> dict[str, Any]:
                 data["secret_enc"],
                 data["imap_host"],
                 int(data["imap_port"]),
-                1 if data.get("imap_ssl", True) else 0,
+                imap_ssl,
+                imap_security,
                 data["smtp_host"],
                 int(data["smtp_port"]),
                 data.get("smtp_security", "ssl"),
@@ -349,6 +361,7 @@ def update_account(account_id: str, fields: dict[str, Any]) -> dict[str, Any] | 
         "imap_host",
         "imap_port",
         "imap_ssl",
+        "imap_security",
         "smtp_host",
         "smtp_port",
         "smtp_security",
@@ -474,6 +487,37 @@ def get_folder(account_id: str, name: str) -> dict[str, Any] | None:
     return _row_to_dict(row)
 
 
+def find_inbox_folder(account_id: str) -> dict[str, Any] | None:
+    """Resolve the account's inbox folder regardless of INBOX/Inbox casing."""
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM folders
+            WHERE account_id = ? AND hidden = 0
+              AND (special_use = 'inbox' OR name = 'INBOX' COLLATE NOCASE)
+            ORDER BY CASE WHEN name = 'INBOX' THEN 0 WHEN special_use = 'inbox' THEN 1 ELSE 2 END
+            LIMIT 1
+            """,
+            (account_id,),
+        ).fetchone()
+    return _row_to_dict(row)
+
+
+def find_special_folder(account_id: str, special_use: str) -> dict[str, Any] | None:
+    """Find a visible selectable folder by special_use (e.g. 'trash', 'archive')."""
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM folders
+            WHERE account_id = ? AND hidden = 0 AND selectable = 1 AND special_use = ?
+            ORDER BY name COLLATE NOCASE ASC
+            LIMIT 1
+            """,
+            (account_id, special_use),
+        ).fetchone()
+    return _row_to_dict(row)
+
+
 def set_folder_uidvalidity(account_id: str, name: str, uidvalidity: int) -> None:
     with connection() as conn:
         conn.execute(
@@ -495,12 +539,21 @@ def set_folder_synced(account_id: str, name: str) -> None:
         )
 
 
-def clear_folder_messages(account_id: str, name: str) -> None:
+def clear_folder_messages(account_id: str, name: str) -> list[dict[str, Any]]:
+    """Delete all cached messages for a folder and return their cache metadata."""
     with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, uid, raw_path, inline_json FROM messages
+            WHERE account_id = ? AND folder = ?
+            """,
+            (account_id, name),
+        ).fetchall()
         conn.execute(
             "DELETE FROM messages WHERE account_id = ? AND folder = ?",
             (account_id, name),
         )
+    return [dict(row) for row in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +590,26 @@ ON CONFLICT(account_id, folder, uidvalidity, uid) DO UPDATE SET
 """
 
 
+_UPDATE_METADATA_ONLY_SQL = """
+UPDATE messages SET
+    message_id = ?,
+    in_reply_to = ?,
+    references_header = ?,
+    cc_json = ?,
+    reply_to_json = ?,
+    date_ts = ?,
+    internal_date_ts = ?,
+    flags_json = ?,
+    is_seen = ?,
+    is_flagged = ?,
+    is_answered = ?,
+    size = ?,
+    has_attachments = CASE WHEN body_cached = 1 THEN has_attachments ELSE ? END,
+    updated_at = ?
+WHERE id = ?
+"""
+
+
 def upsert_messages(messages: Iterable[dict[str, Any]]) -> tuple[int, int]:
     added = 0
     updated = 0
@@ -546,20 +619,77 @@ def upsert_messages(messages: Iterable[dict[str, Any]]) -> tuple[int, int]:
         return added, updated
     with connection() as conn:
         # One lookup per chunk instead of one SELECT per message.
-        existing: set[str] = set()
+        # Fetch FTS-indexed text columns so unchanged conflicts can skip
+        # touching those columns and avoid firing messages_fts_au.
+        existing: dict[str, tuple[str, str, str, str, int]] = {}
         ids = [str(message["id"]) for message in items]
         for start in range(0, len(ids), 500):
             chunk = ids[start : start + 500]
             placeholders = ",".join("?" for _ in chunk)
-            existing.update(
-                row[0]
-                for row in conn.execute(
-                    f"SELECT id FROM messages WHERE id IN ({placeholders})", chunk
+            for row in conn.execute(
+                f"""
+                SELECT id, subject, from_json, to_json, snippet, body_cached
+                FROM messages WHERE id IN ({placeholders})
+                """,
+                chunk,
+            ):
+                existing[str(row["id"])] = (
+                    row["subject"] or "",
+                    row["from_json"] or "[]",
+                    row["to_json"] or "[]",
+                    row["snippet"] or "",
+                    int(row["body_cached"] or 0),
                 )
-            )
         for message in items:
+            msg_id = str(message["id"])
+            subject = message.get("subject", "")
+            from_json = json.dumps(message.get("from", []), ensure_ascii=False)
+            to_json = json.dumps(message.get("to", []), ensure_ascii=False)
+            cc_json = json.dumps(message.get("cc", []), ensure_ascii=False)
+            reply_to_json = json.dumps(message.get("reply_to", []), ensure_ascii=False)
+            snippet = message.get("snippet", "")
+            flags_json = json.dumps(message.get("flags", []), ensure_ascii=False)
+            is_seen = 1 if message.get("is_seen") else 0
+            is_flagged = 1 if message.get("is_flagged") else 0
+            is_answered = 1 if message.get("is_answered") else 0
+            size = int(message.get("size") or 0)
+            has_attachments = 1 if message.get("has_attachments") else 0
+
+            stored = existing.get(msg_id)
+            if stored is not None:
+                old_subject, old_from, old_to, old_snippet, body_cached = stored
+                effective_snippet = old_snippet if body_cached == 1 else snippet
+                if (
+                    subject == old_subject
+                    and from_json == old_from
+                    and to_json == old_to
+                    and effective_snippet == old_snippet
+                ):
+                    conn.execute(
+                        _UPDATE_METADATA_ONLY_SQL,
+                        (
+                            message.get("message_id"),
+                            message.get("in_reply_to"),
+                            message.get("references_header"),
+                            cc_json,
+                            reply_to_json,
+                            int(message.get("date_ts") or 0),
+                            message.get("internal_date_ts"),
+                            flags_json,
+                            is_seen,
+                            is_flagged,
+                            is_answered,
+                            size,
+                            has_attachments,
+                            timestamp,
+                            msg_id,
+                        ),
+                    )
+                    updated += 1
+                    continue
+
             values = (
-                message["id"],
+                msg_id,
                 message["account_id"],
                 message["folder"],
                 int(message["uid"]),
@@ -567,28 +697,29 @@ def upsert_messages(messages: Iterable[dict[str, Any]]) -> tuple[int, int]:
                 message.get("message_id"),
                 message.get("in_reply_to"),
                 message.get("references_header"),
-                message.get("subject", ""),
-                json.dumps(message.get("from", []), ensure_ascii=False),
-                json.dumps(message.get("to", []), ensure_ascii=False),
-                json.dumps(message.get("cc", []), ensure_ascii=False),
-                json.dumps(message.get("reply_to", []), ensure_ascii=False),
+                subject,
+                from_json,
+                to_json,
+                cc_json,
+                reply_to_json,
                 int(message.get("date_ts") or 0),
                 message.get("internal_date_ts"),
-                message.get("snippet", ""),
-                json.dumps(message.get("flags", []), ensure_ascii=False),
-                1 if message.get("is_seen") else 0,
-                1 if message.get("is_flagged") else 0,
-                1 if message.get("is_answered") else 0,
-                int(message.get("size") or 0),
-                1 if message.get("has_attachments") else 0,
+                snippet,
+                flags_json,
+                is_seen,
+                is_flagged,
+                is_answered,
+                size,
+                has_attachments,
                 timestamp,
                 timestamp,
             )
             conn.execute(_UPSERT_SQL, values)
-            if message["id"] in existing:
+            if stored is not None:
                 updated += 1
             else:
                 added += 1
+                existing[msg_id] = (subject, from_json, to_json, snippet, 0)
     return added, updated
 
 
@@ -603,7 +734,7 @@ def get_message(message_id: str) -> dict[str, Any] | None:
 def update_message_flags(
     message_id: str, flags: Sequence[str]
 ) -> dict[str, Any] | None:
-    normalized = sorted(set(str(flag) for flag in flags))
+    normalized = sorted({str(flag) for flag in flags})
     lowered = {flag.lower() for flag in normalized}
     with connection() as conn:
         conn.execute(
@@ -632,7 +763,7 @@ def count_accounts() -> int:
         return int(conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
 
 
-def recent_message_uids(account_id: str, folder: str, limit: int = 30) -> list[int]:
+def recent_message_uids(account_id: str, folder: str, limit: int = 200) -> list[int]:
     with connection() as conn:
         rows = conn.execute(
             """
@@ -640,9 +771,106 @@ def recent_message_uids(account_id: str, folder: str, limit: int = 30) -> list[i
             WHERE account_id = ? AND folder = ?
             ORDER BY uid DESC LIMIT ?
             """,
-            (account_id, folder, max(1, min(int(limit), 200))),
+            (account_id, folder, max(1, min(int(limit), 500))),
         ).fetchall()
     return [int(row["uid"]) for row in rows]
+
+
+def flag_refresh_uids(
+    account_id: str,
+    folder: str,
+    *,
+    recent_limit: int = 200,
+    active_limit: int = 200,
+) -> list[int]:
+    """Return UIDs whose flags should be refreshed: recent messages plus unread/flagged ones."""
+    recent_cap = max(1, min(int(recent_limit), 500))
+    active_cap = max(0, min(int(active_limit), 500))
+    with connection() as conn:
+        recent_rows = conn.execute(
+            """
+            SELECT uid FROM messages
+            WHERE account_id = ? AND folder = ?
+            ORDER BY uid DESC LIMIT ?
+            """,
+            (account_id, folder, recent_cap),
+        ).fetchall()
+        uids = {int(row["uid"]) for row in recent_rows}
+        if active_cap > 0:
+            active_rows = conn.execute(
+                """
+                SELECT uid FROM messages
+                WHERE account_id = ? AND folder = ?
+                  AND (is_seen = 0 OR is_flagged = 1)
+                ORDER BY uid DESC LIMIT ?
+                """,
+                (account_id, folder, active_cap),
+            ).fetchall()
+            uids.update(int(row["uid"]) for row in active_rows)
+    return sorted(uids, reverse=True)
+
+
+def list_uids_in_range(
+    account_id: str, folder: str, min_uid: int, max_uid: int
+) -> list[int]:
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT uid FROM messages
+            WHERE account_id = ? AND folder = ? AND uid >= ? AND uid <= ?
+            ORDER BY uid ASC
+            """,
+            (account_id, folder, int(min_uid), int(max_uid)),
+        ).fetchall()
+    return [int(row["uid"]) for row in rows]
+
+
+def delete_message_by_id(message_id: str) -> dict[str, Any] | None:
+    """Delete a single cached message by local id and return its cache metadata."""
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT id, account_id, folder, uid, raw_path, inline_json FROM messages
+            WHERE id = ?
+            """,
+            (message_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+    return dict(row)
+
+
+def delete_messages_by_uid(
+    account_id: str, folder: str, uids: Sequence[int]
+) -> list[dict[str, Any]]:
+    """Delete cached messages by UID and return their metadata for cache cleanup."""
+    clean_uids = sorted({int(uid) for uid in uids})
+    if not clean_uids:
+        return []
+    deleted: list[dict[str, Any]] = []
+    with connection() as conn:
+        for start in range(0, len(clean_uids), 400):
+            chunk = clean_uids[start : start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT id, uid, raw_path, inline_json FROM messages
+                WHERE account_id = ? AND folder = ? AND uid IN ({placeholders})
+                """,
+                (account_id, folder, *chunk),
+            ).fetchall()
+            if not rows:
+                continue
+            deleted.extend(dict(row) for row in rows)
+            conn.execute(
+                f"""
+                DELETE FROM messages
+                WHERE account_id = ? AND folder = ? AND uid IN ({placeholders})
+                """,
+                (account_id, folder, *chunk),
+            )
+    return deleted
 
 
 def update_flags_by_uid(
@@ -785,6 +1013,44 @@ def save_raw_path(message_id: str, raw_path: str) -> None:
         )
 
 
+def count_cached_bodies() -> int:
+    with connection() as conn:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE body_cached = 1 OR raw_path IS NOT NULL"
+            ).fetchone()[0]
+        )
+
+
+def reset_body_cache(account_id: str | None = None) -> int:
+    """Clear only cached body/raw columns without touching accounts or message index."""
+    timestamp = now_iso()
+    with connection() as conn:
+        if account_id:
+            cursor = conn.execute(
+                """
+                UPDATE messages
+                SET body_cached = 0, body_html = NULL, body_text = NULL,
+                    attachments_json = '[]', inline_json = '[]',
+                    raw_path = NULL, updated_at = ?
+                WHERE account_id = ? AND (body_cached = 1 OR raw_path IS NOT NULL)
+                """,
+                (timestamp, account_id),
+            )
+        else:
+            cursor = conn.execute(
+                """
+                UPDATE messages
+                SET body_cached = 0, body_html = NULL, body_text = NULL,
+                    attachments_json = '[]', inline_json = '[]',
+                    raw_path = NULL, updated_at = ?
+                WHERE body_cached = 1 OR raw_path IS NOT NULL
+                """,
+                (timestamp,),
+            )
+        return int(cursor.rowcount or 0)
+
+
 def _fts_expression(query: str) -> str | None:
     """Build a safe FTS5 MATCH expression, or None when FTS cannot help.
 
@@ -840,29 +1106,49 @@ def message_filter_clause(
     return clauses, params
 
 
+_SUMMARY_COLUMNS = (
+    "m.id, m.account_id, m.folder, m.uid, m.uidvalidity, m.message_id, "
+    "m.subject, m.from_json, m.to_json, m.cc_json, m.reply_to_json, "
+    "m.date_ts, m.internal_date_ts, m.snippet, m.flags_json, "
+    "m.is_seen, m.is_flagged, m.is_answered, m.size, m.has_attachments, "
+    "m.body_cached"
+)
+
+
 def list_messages(
     *,
     account_id: str | None,
     folder: str | None = "INBOX",
+    unified_inbox: bool = False,
     query: str = "",
     message_filter: str = "all",
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     clauses, params = message_filter_clause(query=query, message_filter=message_filter)
+    folder_join = ""
     if account_id:
         clauses.insert(0, "m.account_id = ?")
         params.insert(0, account_id)
-    if folder:
+    if unified_inbox:
+        folder_join = (
+            " JOIN folders f ON f.account_id = m.account_id AND f.name = m.folder"
+        )
+        clauses.append("f.hidden = 0")
+        clauses.append("(f.special_use = 'inbox' OR m.folder = 'INBOX' COLLATE NOCASE)")
+    elif folder:
         clauses.append("m.folder = ?")
         params.append(folder)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    base = "FROM messages m JOIN accounts a ON a.id = m.account_id" + where
+    base = (
+        f"FROM messages m JOIN accounts a ON a.id = m.account_id{folder_join}" + where
+    )
     with connection() as conn:
         total = conn.execute(f"SELECT COUNT(*) {base}", params).fetchone()[0]
         rows = conn.execute(
             f"""
-            SELECT m.*, a.email AS account_email, a.display_name AS account_display_name,
+            SELECT {_SUMMARY_COLUMNS},
+                   a.email AS account_email, a.display_name AS account_display_name,
                    a.color AS account_color, a.provider AS account_provider
             {base}
             ORDER BY m.date_ts DESC, m.uid DESC
@@ -871,19 +1157,6 @@ def list_messages(
             (*params, max(1, min(limit, 200)), max(0, offset)),
         ).fetchall()
     return [dict(row) for row in rows], int(total)
-
-
-def unread_total() -> int:
-    with connection() as conn:
-        return int(
-            conn.execute(
-                """
-                SELECT COUNT(*) FROM messages m
-                JOIN folders f ON f.account_id = m.account_id AND f.name = m.folder
-                WHERE m.is_seen = 0 AND f.hidden = 0
-                """
-            ).fetchone()[0]
-        )
 
 
 def get_message_bounds(account_id: str, folder: str) -> dict[str, int]:

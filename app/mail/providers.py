@@ -176,7 +176,3 @@ def get_provider(key: str) -> dict[str, Any]:
 
 def is_netease(provider: str) -> bool:
     return provider in {"163", "126"}
-
-
-def is_oauth_provider(provider: str) -> bool:
-    return bool(get_provider(provider).get("oauth_provider"))

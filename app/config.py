@@ -8,9 +8,11 @@ import sys
 import threading
 from pathlib import Path
 
+from app import __version__
+
 APP_NAME = "MailDesk"
 APP_NAME_CN = "邮枢"
-APP_VERSION = "1.1.1"
+APP_VERSION = __version__
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
@@ -36,6 +38,19 @@ LOG_PATH = DATA_DIR / "maildesk.log"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("MAILDESK_PORT", "8765"))
 DESKTOP_MODE = os.environ.get("MAILDESK_DESKTOP", "").lower() in {"1", "true", "yes"}
+
+
+def current_port() -> int:
+    """Return the active loopback port, reflecting runtime MAILDESK_PORT overrides."""
+    raw = os.environ.get("MAILDESK_PORT")
+    if raw:
+        try:
+            value = int(raw)
+            if 1 <= value <= 65535:
+                return value
+        except ValueError:
+            pass
+    return PORT
 
 
 # Google requires a loopback IP for desktop OAuth clients; Microsoft requires localhost.

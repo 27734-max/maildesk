@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import html as html_module
+import logging
 import mimetypes
 import re
 import smtplib
@@ -22,6 +23,16 @@ from app.security import EncryptionError, decrypt_json
 
 SMTP_TIMEOUT = 30
 EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
+logger = logging.getLogger("maildesk.smtp")
+
+
+def _close_smtp(server: smtplib.SMTP | None) -> None:
+    if server is None:
+        return
+    try:
+        server.quit()
+    except (smtplib.SMTPException, OSError):
+        logger.debug("Ignoring error while closing SMTP connection", exc_info=True)
 
 
 def _decode_smtp_error(exc: smtplib.SMTPResponseException) -> str:
@@ -177,42 +188,32 @@ def _connect(account: dict[str, Any]) -> smtplib.SMTP:
         _smtp_login(server, account)
         return server
     except MailError:
-        if server is not None:
-            try:
-                server.quit()
-            except Exception:
-                pass
+        _close_smtp(server)
         raise
-    except Exception as exc:
-        if server is not None:
-            try:
-                server.quit()
-            except Exception:
-                pass
+    except (smtplib.SMTPException, OSError, ssl.SSLError) as exc:
+        _close_smtp(server)
         raise friendly_smtp_error(exc) from exc
 
 
 def test_smtp(account: dict[str, Any]) -> None:
     try:
         server = _connect(account)
-    except Exception as exc:
+    except (MailError, smtplib.SMTPException, OSError, ssl.SSLError) as exc:
         raise friendly_smtp_error(exc) from exc
     try:
         server.noop()
     finally:
-        try:
-            server.quit()
-        except Exception:
-            pass
+        _close_smtp(server)
 
 
 def parse_recipients(values: Iterable[str] | str | None) -> list[tuple[str, str]]:
     if values is None:
         return []
-    if isinstance(values, str):
-        raw_values = [values]
-    else:
-        raw_values = [str(value) for value in values if value]
+    raw_values = (
+        [values]
+        if isinstance(values, str)
+        else [str(value) for value in values if value]
+    )
     raw_values = [value.replace("；", ",").replace(";", ",") for value in raw_values]
     result: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -300,10 +301,6 @@ def _wrap_message_id(value: str) -> str:
     return value
 
 
-def _html_from_attachment_name(filename: str) -> str:
-    return html_module.escape(filename)
-
-
 def build_message(
     account: dict[str, Any],
     *,
@@ -385,7 +382,7 @@ def build_message(
             )
         except Exception as exc:
             raise MailError(
-                f"无法添加附件「{_html_from_attachment_name(filename)}」。",
+                f"无法添加附件「{filename}」。",
                 code="attachment_error",
             ) from exc
 
@@ -416,13 +413,10 @@ def send_raw_message(
         payload = msg.as_bytes(policy=policy.SMTP)
         server.sendmail(sender, recipients, payload)
         return payload
-    except Exception as exc:
+    except (smtplib.SMTPException, OSError, ssl.SSLError, ValueError) as exc:
         raise friendly_smtp_error(exc) from exc
     finally:
-        try:
-            server.quit()
-        except Exception:
-            pass
+        _close_smtp(server)
 
 
 def prepare_and_send(

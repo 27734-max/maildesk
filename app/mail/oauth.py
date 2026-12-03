@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import re
 import threading
@@ -11,7 +12,7 @@ from urllib.parse import urlencode
 import httpx
 
 from app import db
-from app.config import GOOGLE_REDIRECT_URI, MICROSOFT_REDIRECT_URI
+from app.config import APP_VERSION, GOOGLE_REDIRECT_URI, MICROSOFT_REDIRECT_URI
 from app.mail.errors import MailError
 from app.security import EncryptionError, decrypt_json, encrypt_json
 
@@ -133,7 +134,10 @@ def _post_token(url: str, data: dict[str, str], provider: str) -> dict[str, Any]
             response = client.post(
                 url,
                 data=data,
-                headers={"Accept": "application/json", "User-Agent": "MailDesk/1.0"},
+                headers={
+                    "Accept": "application/json",
+                    "User-Agent": f"MailDesk/{APP_VERSION}",
+                },
             )
     except httpx.HTTPError as exc:
         raise MailError(
@@ -160,6 +164,13 @@ def _post_token(url: str, data: dict[str, str], provider: str) -> dict[str, Any]
 
 
 def _decode_jwt_payload(token: str | None) -> dict[str, Any]:
+    """Decode claims from an OIDC id_token received directly from the token endpoint.
+
+    Signature verification is intentionally omitted ONLY because this helper is
+    used exclusively on tokens just returned over HTTPS from Google/Microsoft's
+    official token endpoint during code exchange (OIDC Core §3.1.3.7). Never
+    call this on untrusted or externally supplied JWTs.
+    """
     if not token:
         return {}
     try:
@@ -170,7 +181,7 @@ def _decode_jwt_payload(token: str | None) -> dict[str, Any]:
         raw = base64.urlsafe_b64decode(payload.encode("ascii"))
         value = json.loads(raw.decode("utf-8"))
         return value if isinstance(value, dict) else {}
-    except Exception:
+    except (ValueError, TypeError, UnicodeError, binascii.Error):
         return {}
 
 
@@ -189,7 +200,7 @@ def _fetch_identity(
                     headers={
                         "Authorization": f"Bearer {access_token}",
                         "Accept": "application/json",
-                        "User-Agent": "MailDesk/1.0",
+                        "User-Agent": f"MailDesk/{APP_VERSION}",
                     },
                 )
                 payload = response.json() if response.status_code < 400 else {}
@@ -380,10 +391,3 @@ def ensure_access_token(
         db.update_account(account["id"], {"secret_enc": secret, "sync_error": None})
         account["secret_enc"] = secret
         return str(refreshed["access_token"])
-
-
-def token_expiry_label(auth: dict[str, Any]) -> str:
-    expires_at = int(auth.get("expires_at") or 0)
-    if not expires_at:
-        return "未知"
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(expires_at))

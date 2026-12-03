@@ -7,6 +7,29 @@ $ErrorActionPreference = "Continue"
 $PSNativeCommandUseErrorActionPreference = $false
 Set-Location $PSScriptRoot
 
+$initText = Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot "app\__init__.py")
+if ($initText -notmatch '__version__\s*=\s*"(\d+)\.(\d+)\.(\d+)"') {
+    throw "Could not parse __version__ from app\__init__.py."
+}
+$verMajor = $Matches[1]
+$verMinor = $Matches[2]
+$verPatch = $Matches[3]
+$verStr = "$verMajor.$verMinor.$verPatch"
+$verTuple = "($verMajor, $verMinor, $verPatch, 0)"
+$verInfoPath = Join-Path $PSScriptRoot "assets\version_info.txt"
+if (Test-Path $verInfoPath) {
+    $verInfo = Get-Content -Raw -Encoding UTF8 $verInfoPath
+    $synced = $verInfo `
+        -replace 'filevers=\(\d+,\s*\d+,\s*\d+,\s*\d+\)', "filevers=$verTuple" `
+        -replace 'prodvers=\(\d+,\s*\d+,\s*\d+,\s*\d+\)', "prodvers=$verTuple" `
+        -replace "StringStruct\('FileVersion',\s*'[^']+'\)", "StringStruct('FileVersion', '$verStr')" `
+        -replace "StringStruct\('ProductVersion',\s*'[^']+'\)", "StringStruct('ProductVersion', '$verStr')"
+    if ($synced -ne $verInfo) {
+        Write-Host "Syncing assets\version_info.txt to version $verStr..."
+        Set-Content -Path $verInfoPath -Value $synced -Encoding UTF8 -NoNewline
+    }
+}
+
 $python = Join-Path $PSScriptRoot ".buildvenv\Scripts\python.exe"
 if (-not (Test-Path $python)) {
     Write-Host "Creating build environment..."

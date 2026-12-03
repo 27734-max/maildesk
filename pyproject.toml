@@ -1,0 +1,43 @@
+[project]
+name = "maildesk"
+dynamic = ["version"]
+description = "Local-first multi-account desktop mail client"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+exclude = [".buildvenv", ".venv", "build", "dist"]
+
+[tool.ruff.lint]
+select = [
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "C4",
+    "BLE",
+    "LOG",
+    "S110",
+    "S112",
+    "RUF",
+    "TRY401",
+    "PLW1510",
+    "PYI034",
+]
+ignore = [
+    "RUF001",
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"app/security.py" = ["SIM105"]
+"tests/*" = ["S110"]

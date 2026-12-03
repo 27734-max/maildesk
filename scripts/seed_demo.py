@@ -9,6 +9,7 @@ This file never contains real credentials and is not used by the application.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import sys
@@ -22,9 +23,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("MAILDESK_DATA_DIR", str(PROJECT_ROOT / "data-demo"))
 
-from app import db
-from app.config import DATA_DIR
-from app.security import encrypt_json
+from app import db  # isort: skip
+from app.config import DATA_DIR  # isort: skip
+from app.security import encrypt_json  # isort: skip
 
 
 DEMO_SENTINEL = ".maildesk-demo"
@@ -54,10 +55,8 @@ def reset() -> None:
     if DATA_DIR.exists():
         shutil.rmtree(DATA_DIR, ignore_errors=True)
     db.init_db()
-    try:
+    with contextlib.suppress(OSError):
         (DATA_DIR / DEMO_SENTINEL).write_text("MailDesk demo data\n", encoding="utf-8")
-    except OSError:
-        pass
 
 
 def ago(days: int = 0, hours: int = 0, minutes: int = 0) -> int:

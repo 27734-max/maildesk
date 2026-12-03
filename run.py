@@ -23,10 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 
 
 def choose_port(value: str | None) -> int:
-    if value:
-        port = int(value)
-    else:
-        port = int(os.environ.get("MAILDESK_PORT", "8765"))
+    port = int(value) if value else int(os.environ.get("MAILDESK_PORT", "8765"))
     if not 1 <= port <= 65535:
         raise ValueError("端口必须在 1 到 65535 之间。")
     return port
@@ -197,4 +194,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except KeyboardInterrupt:
         print("\nMailDesk 已停止。")
-        raise SystemExit(0)
+        raise SystemExit(0) from None

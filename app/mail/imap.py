@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import imaplib
+import logging
 import socket
 import ssl
+import threading
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -21,6 +24,9 @@ from app.security import EncryptionError, decrypt_json
 
 IMAP_TIMEOUT = 30
 FETCH_BATCH = 20
+POOL_IDLE_TTL = 120.0
+POOL_MAX_PER_ACCOUNT = 2
+logger = logging.getLogger("maildesk.imap")
 FETCH_ITEMS = [
     "FLAGS",
     "INTERNALDATE",
@@ -87,8 +93,7 @@ def friendly_imap_error(exc: BaseException, context: str = "连接邮箱") -> Ma
         or "invalid credentials" in lowered
         or "login failed" in lowered
         or "login fail" in lowered
-        or "auth" in lowered
-        and "fail" in lowered
+        or ("auth" in lowered and "fail" in lowered)
     ):
         return MailError(
             "邮箱登录失败，授权码或密码不正确。",
@@ -164,15 +169,24 @@ def _authenticate(client: IMAPClient, account: dict[str, Any]) -> None:
                     "support-email": "local-app",
                 }
             )
-        except Exception:
+        except (IMAPClientError, imaplib.IMAP4.error, OSError):
             # ID is best-effort; some servers do not advertise it.
-            pass
+            logger.debug("IMAP ID command not supported or failed", exc_info=True)
+
+
+def effective_imap_security(account: dict[str, Any]) -> str:
+    """Resolve IMAP transport security with full backwards compatibility for imap_ssl."""
+    explicit = str(account.get("imap_security") or "").strip().lower()
+    if explicit in {"ssl", "starttls", "none"}:
+        return explicit
+    return "ssl" if bool(account.get("imap_ssl", True)) else "none"
 
 
 def open_imap(account: dict[str, Any]) -> IMAPClient:
     host = account["imap_host"]
     port = int(account["imap_port"])
-    use_ssl = bool(account["imap_ssl"])
+    security = effective_imap_security(account)
+    use_ssl = security == "ssl"
     client: IMAPClient | None = None
     try:
         context = ssl.create_default_context()
@@ -183,14 +197,12 @@ def open_imap(account: dict[str, Any]) -> IMAPClient:
             ssl_context=context if use_ssl else None,
             timeout=IMAP_TIMEOUT,
         )
+        if security == "starttls":
+            client.starttls(ssl_context=context)
         _authenticate(client, account)
         return client
     except MailError:
-        if client is not None:
-            try:
-                client.logout()
-            except Exception:
-                pass
+        _close_client(client)
         raise
     except (
         LoginError,
@@ -199,11 +211,7 @@ def open_imap(account: dict[str, Any]) -> IMAPClient:
         OSError,
         ssl.SSLError,
     ) as exc:
-        if client is not None:
-            try:
-                client.logout()
-            except Exception:
-                pass
+        _close_client(client)
         lowered = str(exc).lower()
         if account.get("auth_type") == "oauth" and (
             "auth" in lowered or "login" in lowered or "credential" in lowered
@@ -215,29 +223,173 @@ def open_imap(account: dict[str, Any]) -> IMAPClient:
                 status_code=401,
             ) from exc
         raise friendly_imap_error(exc, "登录邮箱") from exc
-    except Exception as exc:
-        if client is not None:
-            try:
-                client.logout()
-            except Exception:
-                pass
+    except ValueError as exc:
+        _close_client(client)
         raise friendly_imap_error(exc, "登录邮箱") from exc
+
+
+def _close_client(client: Any) -> None:
+    if client is None:
+        return
+    try:
+        client.logout()
+    except (IMAPClientError, imaplib.IMAP4.error, OSError, ssl.SSLError):
+        logger.debug("Ignoring IMAP logout error during close", exc_info=True)
+        try:
+            sock = getattr(client, "_imap", None)
+            if sock is not None and hasattr(sock, "shutdown"):
+                sock.shutdown()
+        except OSError:
+            logger.debug("Ignoring IMAP socket shutdown error", exc_info=True)
+
+
+def _account_fingerprint(account: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        str(account.get("id") or ""),
+        str(account.get("imap_host") or ""),
+        int(account.get("imap_port") or 993),
+        effective_imap_security(account),
+        str(account.get("username") or ""),
+        str(account.get("secret_enc") or ""),
+    )
+
+
+def _is_poolable(account: dict[str, Any]) -> bool:
+    account_id = str(account.get("id") or "").strip()
+    return bool(account_id and account_id != "probe")
+
+
+def _is_client_alive(client: Any) -> bool:
+    try:
+        client.noop()
+        return True
+    except (IMAPClientError, imaplib.IMAP4.error, OSError, ssl.SSLError):
+        return False
+
+
+class _ImapPool:
+    """Thread-safe per-account idle IMAP connection pool.
+
+    Each caller borrows an exclusive connection and returns it on exit; no two
+    threads ever share the same IMAPClient concurrently.
+    """
+
+    def __init__(
+        self,
+        *,
+        idle_ttl: float = POOL_IDLE_TTL,
+        max_per_account: int = POOL_MAX_PER_ACCOUNT,
+    ) -> None:
+        self.idle_ttl = float(idle_ttl)
+        self.max_per_account = max(1, int(max_per_account))
+        self._lock = threading.Lock()
+        self._buckets: dict[str, list[tuple[Any, tuple[Any, ...], float]]] = {}
+
+    def borrow(self, account: dict[str, Any]) -> IMAPClient:
+        if not _is_poolable(account):
+            return open_imap(account)
+        account_id = str(account["id"])
+        fingerprint = _account_fingerprint(account)
+        stale_clients: list[Any] = []
+        while True:
+            candidate = None
+            now = time.monotonic()
+            with self._lock:
+                bucket = self._buckets.get(account_id)
+                while bucket:
+                    client, stored_fp, last_used = bucket.pop()
+                    if (now - last_used) > self.idle_ttl or stored_fp != fingerprint:
+                        stale_clients.append(client)
+                        continue
+                    candidate = client
+                    break
+                if bucket is not None and not bucket:
+                    self._buckets.pop(account_id, None)
+            for dead in stale_clients:
+                _close_client(dead)
+            stale_clients.clear()
+            if candidate is None:
+                return open_imap(account)
+            if _is_client_alive(candidate):
+                return candidate
+            _close_client(candidate)
+
+    def release(
+        self, account: dict[str, Any], client: Any, *, healthy: bool = True
+    ) -> None:
+        if not healthy or not _is_poolable(account):
+            _close_client(client)
+            return
+        account_id = str(account["id"])
+        fingerprint = _account_fingerprint(account)
+        now = time.monotonic()
+        discard: list[Any] = []
+        with self._lock:
+            bucket = self._buckets.setdefault(account_id, [])
+            kept: list[tuple[Any, tuple[Any, ...], float]] = []
+            for item_client, item_fp, last_used in bucket:
+                if (now - last_used) > self.idle_ttl or item_fp != fingerprint:
+                    discard.append(item_client)
+                else:
+                    kept.append((item_client, item_fp, last_used))
+            if len(kept) < self.max_per_account:
+                kept.append((client, fingerprint, now))
+            else:
+                discard.append(client)
+            self._buckets[account_id] = kept
+        for dead in discard:
+            _close_client(dead)
+
+    def evict(self, account_id: str) -> int:
+        with self._lock:
+            bucket = self._buckets.pop(str(account_id), [])
+        for client, _fp, _ts in bucket:
+            _close_client(client)
+        return len(bucket)
+
+    def clear(self) -> int:
+        with self._lock:
+            all_items = [
+                client
+                for bucket in self._buckets.values()
+                for client, _fp, _ts in bucket
+            ]
+            self._buckets.clear()
+        for client in all_items:
+            _close_client(client)
+        return len(all_items)
+
+
+_IMAP_POOL = _ImapPool()
+
+
+def evict_account_connections(account_id: str) -> int:
+    """Close and remove any pooled IMAP connections for an account."""
+    return _IMAP_POOL.evict(account_id)
+
+
+def close_all_connections() -> int:
+    """Close all pooled IMAP connections (e.g. on app shutdown)."""
+    return _IMAP_POOL.clear()
 
 
 @contextmanager
 def imap_session(account: dict[str, Any]) -> Iterator[IMAPClient]:
-    client = open_imap(account)
+    client = _IMAP_POOL.borrow(account)
+    healthy = True
     try:
         yield client
     except MailError:
+        healthy = False
         raise
     except (IMAPClientError, imaplib.IMAP4.error, OSError, ssl.SSLError) as exc:
+        healthy = False
         raise friendly_imap_error(exc, "读取邮箱") from exc
+    except BaseException:
+        healthy = False
+        raise
     finally:
-        try:
-            client.logout()
-        except Exception:
-            pass
+        _IMAP_POOL.release(account, client, healthy=healthy)
 
 
 def _special_use_from_name(name: str) -> str | None:
@@ -334,7 +486,7 @@ def select_folder(client: IMAPClient, folder: str, readonly: bool) -> int:
         try:
             status = client.folder_status(folder, ["UIDVALIDITY"])
             uidvalidity = status.get(b"UIDVALIDITY") or status.get("UIDVALIDITY")
-        except Exception:
+        except (IMAPClientError, imaplib.IMAP4.error, OSError, ssl.SSLError):
             uidvalidity = 0
     try:
         return int(uidvalidity or 0)
@@ -370,6 +522,16 @@ def search_older_uids(client: IMAPClient, before_uid: int) -> list[int]:
         return []
     uids = _search_uids(client, ["UID", f"1:{before_uid - 1}"], "检索历史邮件")
     return [uid for uid in uids if uid < before_uid]
+
+
+def search_uid_range(client: IMAPClient, start_uid: int, end_uid: int) -> list[int]:
+    """UIDs currently present on the server within [start_uid, end_uid]."""
+    start_uid = max(1, int(start_uid))
+    end_uid = int(end_uid)
+    if end_uid < start_uid:
+        return []
+    uids = _search_uids(client, ["UID", f"{start_uid}:{end_uid}"], "核对已同步邮件")
+    return [uid for uid in uids if start_uid <= uid <= end_uid]
 
 
 def message_count(client: IMAPClient, folder: str) -> int | None:
@@ -453,8 +615,9 @@ def fetch_messages(
                     size=int(size or 0),
                     bodystructure=structure,
                 )
-            except Exception:
+            except (ValueError, TypeError, LookupError, KeyError, IndexError):
                 # A broken message should not abort an entire folder sync.
+                logger.debug("Skipping unparseable message UID %s", uid, exc_info=True)
                 continue
             local_id = db.message_local_id(account_id, folder, uidvalidity, int(uid))
             results.append(
@@ -543,6 +706,73 @@ def fetch_flags(client: IMAPClient, uids: list[int]) -> dict[int, list[str]]:
     return result
 
 
+def has_capability(client: IMAPClient, capability: str) -> bool:
+    try:
+        return bool(client.has_capability(capability))
+    except (IMAPClientError, imaplib.IMAP4.error, OSError, AttributeError):
+        return False
+
+
+def _expunge_uids(client: IMAPClient, uids: list[int]) -> None:
+    if not uids:
+        return
+    try:
+        if has_capability(client, "UIDPLUS"):
+            client.expunge(uids)
+        else:
+            client.expunge()
+    except TypeError:
+        client.expunge()
+
+
+def move_messages(
+    client: IMAPClient, uids: int | Iterable[int], dest_folder: str
+) -> str:
+    """Move messages to another folder, preferring IMAP MOVE with COPY+Deleted fallback."""
+    batch = _uid_list(uids)
+    if not batch:
+        return "move"
+    use_move = has_capability(client, "MOVE")
+    used_strategy = "move" if use_move else "copy_delete"
+    for start in range(0, len(batch), 200):
+        chunk = batch[start : start + 200]
+        if not chunk:
+            continue
+        if use_move:
+            try:
+                client.move(chunk, dest_folder)
+                continue
+            except (IMAPClientError, imaplib.IMAP4.error, AttributeError):
+                # Fall back to COPY + \Deleted + EXPUNGE when server rejects MOVE.
+                use_move = False
+                used_strategy = "copy_delete"
+            except OSError as exc:
+                raise friendly_imap_error(exc, "移动邮件") from exc
+        try:
+            client.copy(chunk, dest_folder)
+            client.add_flags(chunk, ["\\Deleted"], silent=True)
+            _expunge_uids(client, chunk)
+        except (IMAPClientError, imaplib.IMAP4.error, OSError) as exc:
+            raise friendly_imap_error(exc, "移动邮件") from exc
+    return used_strategy
+
+
+def delete_messages_permanently(
+    client: IMAPClient, uids: int | Iterable[int]
+) -> None:
+    """Mark messages \\Deleted and expunge them from the currently selected folder."""
+    batch = _uid_list(uids)
+    for start in range(0, len(batch), 200):
+        chunk = batch[start : start + 200]
+        if not chunk:
+            continue
+        try:
+            client.add_flags(chunk, ["\\Deleted"], silent=True)
+            _expunge_uids(client, chunk)
+        except (IMAPClientError, imaplib.IMAP4.error, OSError) as exc:
+            raise friendly_imap_error(exc, "彻底删除邮件") from exc
+
+
 def append_to_folder(
     client: IMAPClient, folder: str, raw: bytes, flags: list[str] | None = None
 ) -> None:
@@ -561,12 +791,12 @@ def find_sent_folder(client: IMAPClient) -> str | None:
         found = client.find_special_folder(imapclient.SENT)
         if found:
             return found
-    except Exception:
-        pass
+    except (IMAPClientError, imaplib.IMAP4.error, OSError, ImportError, AttributeError):
+        logger.debug("find_special_folder(SENT) failed, falling back to LIST", exc_info=True)
     try:
         for folder in list_remote_folders(client):
             if folder.get("special_use") == "sent" and folder.get("selectable"):
                 return folder["name"]
-    except Exception:
-        pass
+    except (MailError, IMAPClientError, imaplib.IMAP4.error, OSError):
+        logger.debug("Fallback LIST for sent folder failed", exc_info=True)
     return None

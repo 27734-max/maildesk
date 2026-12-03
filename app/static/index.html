@@ -23,6 +23,9 @@
         <span class="icon-wrap"><svg class="icon"><use href="#i-plus"></use></svg></span>
       </button>
       <div class="rail-spacer"></div>
+      <button class="rail-utility" id="railTheme" type="button" data-action="toggle-theme" title="外观主题：跟随系统" aria-label="切换外观主题">
+        <svg class="icon"><use href="#i-contrast"></use></svg>
+      </button>
       <button class="rail-utility" id="railHelp" type="button" title="帮助与配置指南" aria-label="帮助与配置指南">
         <svg class="icon"><use href="#i-help"></use></svg>
       </button>
@@ -67,7 +70,12 @@
     <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"/><path d="M19.2 13.5a7.7 7.7 0 0 0 0-3l1.8-1.3-1.8-3.1-2.2.8a8 8 0 0 0-2.6-1.5L14 3h-4l-.4 2.4a8 8 0 0 0-2.6 1.5l-2.2-.8L3 9.2l1.8 1.3a7.7 7.7 0 0 0 0 3L3 14.8l1.8 3.1 2.2-.8a8 8 0 0 0 2.6 1.5L10 21h4l.4-2.4a8 8 0 0 0 2.6-1.5l2.2.8 1.8-3.1z"/></symbol>
     <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.8"/><path d="M9.7 9.2a2.4 2.4 0 1 1 3.6 2.1c-.8.5-1.3 1-1.3 1.9v.4"/><circle cx="12" cy="17.1" r=".9" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9.4 5.2 3.6 11l5.8 5.8"/><path d="M3.8 11h9.3c4.3 0 7.1 2.6 7.1 7.2"/></symbol>
+    <symbol id="i-reply-all" viewBox="0 0 24 24"><path d="M7.8 5.5 2.4 11l5.4 5.5"/><path d="M12.4 5.5 7 11l5.4 5.5"/><path d="M7.2 11h7.6c3.8 0 6.4 2.4 6.4 6.8"/></symbol>
     <symbol id="i-forward" viewBox="0 0 24 24"><path d="m14.6 5.2 5.8 5.8-5.8 5.8"/><path d="M20.2 11H11c-4.3 0-7.2 2.6-7.2 7.2"/></symbol>
+    <symbol id="i-folder-move" viewBox="0 0 24 24"><path d="M3.2 6.5a1.8 1.8 0 0 1 1.8-1.8h4.3l2 2.3H19a1.8 1.8 0 0 1 1.8 1.8v9a1.8 1.8 0 0 1-1.8 1.8H5a1.8 1.8 0 0 1-1.8-1.8z"/><path d="M9 13h6"/><path d="m12.5 10.5 2.5 2.5-2.5 2.5"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.8v2.4M12 18.8v2.4M4.9 4.9l1.7 1.7M17.4 17.4l1.7 1.7M2.8 12h2.4M18.8 12h2.4M4.9 19.1l1.7-1.7M17.4 6.6l1.7-1.7"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.8A8 8 0 0 1 9.2 4a8.2 8.2 0 1 0 10.8 10.8z"/></symbol>
+    <symbol id="i-contrast" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="M20 11.5 12.4 19a4.5 4.5 0 0 1-6.4-6.4l7.8-7.8a3 3 0 1 1 4.2 4.2l-7.7 7.7a1.5 1.5 0 1 1-2.1-2.1l7-7"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.8v11.4"/><path d="m7.6 11 4.4 4.4 4.4-4.4"/><path d="M4.2 19.8h15.6"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m5.5 5.5 13 13M18.5 5.5l-13 13"/></symbol>
@@ -76,21 +84,18 @@
     <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.8" y="10" width="14.4" height="10.2" rx="2"/><path d="M8.2 10V7.4a3.8 3.8 0 0 1 7.6 0V10"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 19 5.7v5.4c0 4.6-2.9 8-7 9.9-4.1-1.9-7-5.3-7-9.9V5.7z"/><path d="m8.8 11.7 2.2 2.2 4.3-4.5"/></symbol>
-    <symbol id="i-external" viewBox="0 0 24 24"><path d="M13.5 4.5H20v6.5M20 4.5l-9 9"/><path d="M18 14v5.5H4.5V5H10"/></symbol>
     <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.2" y="4.8" width="17.6" height="14.4" rx="2"/><circle cx="9" cy="9.7" r="1.6"/><path d="m4.5 17 5.2-5 3.8 3.7 2.5-2.4 3.5 3.4"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.4 4.4L19 6.8"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.2" y="8.2" width="11.8" height="12" rx="2"/><path d="M15.8 8.2V5.8a1.8 1.8 0 0 0-1.8-1.8H5.8A1.8 1.8 0 0 0 4 5.8v8.2a1.8 1.8 0 0 0 1.8 1.8h2.4"/></symbol>
-    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.2" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-unread" viewBox="0 0 24 24"><rect x="3.2" y="5.8" width="17.6" height="13" rx="2.4"/><path d="m4 7.5 8 5.4 8-5.4"/><circle cx="18.5" cy="5.5" r="2.6" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-pen" viewBox="0 0 24 24"><path d="M14.5 5.2 18.8 9.5 8.2 20.1l-5.1 1 1-5.1z"/><path d="m13 6.7 4.3 4.3"/></symbol>
     <symbol id="i-inbox-all" viewBox="0 0 24 24"><path d="M4.8 9.2h14.4L21 15v4.5H3V15z"/><path d="M3 15h5l1.6 2.4h4.8L16 15h5"/><path d="M6.2 5.8h11.6M7.7 3.3h8.6"/></symbol>
-    <symbol id="i-wifi-off" viewBox="0 0 24 24"><path d="m3 3 18 18"/><path d="M8.5 8.5A10.8 10.8 0 0 1 21 9.8M3 9.8a11 11 0 0 1 2.6-1.4M6.5 13.3a7 7 0 0 1 8.1-.7M9.5 16.6a2.8 2.8 0 0 1 3.4-.5"/><circle cx="12" cy="20" r=".9" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18.5a4.5 4.5 0 0 1-.6-8.9A6.1 6.1 0 0 1 18 9.9a4.3 4.3 0 0 1-.3 8.6z"/></symbol>
     <symbol id="i-server" viewBox="0 0 24 24"><rect x="3.8" y="4" width="16.4" height="6.2" rx="1.5"/><rect x="3.8" y="13.8" width="16.4" height="6.2" rx="1.5"/><path d="M7.2 7.1h.1M7.2 16.9h.1M11 7.1h6M11 16.9h6"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.8"/><path d="M12 7.8v5.3"/><circle cx="12" cy="16.3" r=".9" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
   </svg>
 
-  <script src="/static/app.js" defer></script>
+  <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

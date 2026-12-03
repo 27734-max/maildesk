@@ -36,8 +36,8 @@ if not copied or not (temp_dir / "maildesk.db").is_file():
 
 os.environ["MAILDESK_DATA_DIR"] = str(temp_dir)
 
-from app import db  # noqa: E402
-from app.config import reset_ensure_cache  # noqa: E402
+from app import db
+from app.config import reset_ensure_cache
 
 reset_ensure_cache()
 db.init_db()

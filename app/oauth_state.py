@@ -49,9 +49,7 @@ def _cleanup() -> None:
     expired = []
     for state, item in _PENDING.items():
         age = now - item.created_at
-        if item.status in {"pending", "processing"} and age > PENDING_TTL_SECONDS:
-            expired.append(state)
-        elif (
+        if (item.status in {"pending", "processing"} and age > PENDING_TTL_SECONDS) or (
             item.status not in {"pending", "processing"}
             and item.completed_at
             and now - item.completed_at > DONE_TTL_SECONDS

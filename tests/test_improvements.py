@@ -453,7 +453,7 @@ def test_key_creation_is_thread_safe():
     def worker():
         try:
             tokens.append(encrypt_text("secret-value"))
-        except BaseException as exc:  # pragma: no cover - only on a race
+        except BaseException as exc:  # noqa: BLE001  # pragma: no cover - only on a race
             errors.append(exc)
 
     threads = [threading.Thread(target=worker) for _ in range(8)]
@@ -518,7 +518,7 @@ def test_non_ascii_tokens_are_rejected_with_401(client):
     # HTTP header values are byte strings; send raw UTF-8 bytes to bypass
     # httpx's ASCII-only str encoding (the server decodes them as latin-1).
     response = client.get(
-        "/api/bootstrap", headers={"X-MailDesk-Token": "中文令牌".encode("utf-8")}
+        "/api/bootstrap", headers={"X-MailDesk-Token": "中文令牌".encode()}
     )
     assert response.status_code == 401
     response = client.get(
@@ -600,7 +600,7 @@ def test_incremental_sync_caps_new_messages(client, monkeypatch):
 
     result = service.sync_folder(account["id"], "INBOX", "new")
     assert len(fetched) == 1
-    assert fetched[0] == list(range(161, 211))
+    assert fetched[0] == list(range(11, 61))
     assert len(fetched[0]) == 50
     assert result["has_more"] is True
 
@@ -697,6 +697,7 @@ def test_check_migration_fails_without_a_source_database():
             env=env,
             cwd=str(PROJECT_ROOT),
             timeout=60,
+            check=False,
         )
         assert result.returncode != 0
         assert "没有找到可迁移的数据库" in (result.stdout + result.stderr)

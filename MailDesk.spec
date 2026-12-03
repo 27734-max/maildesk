@@ -2,6 +2,7 @@
 
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
+# ("app/static", "app/static") recursively packages app/static/js/** and app/static/css/**.
 datas = [
     ("app/static", "app/static"),
     ("assets", "assets"),
@@ -14,20 +15,39 @@ hiddenimports = [
     "uvicorn.protocols.websockets.auto",
     "uvicorn.lifespan.on",
     "webview.platforms.edgechromium",
+    "webview.platforms.winforms",
     "clr_loader",
     "pythonnet",
     "pystray",
+    "pystray._win32",
     "PIL.Image",
     "PIL.IcoImagePlugin",
 ]
+
+EXCLUDED_SUBMODULE_PREFIXES = (
+    "webview.platforms.cocoa",
+    "webview.platforms.gtk",
+    "webview.platforms.qt",
+    "webview.platforms.android",
+    "webview.platforms.cef",
+    "webview.platforms.mshtml",
+    "imapclient.tests",
+    "uvicorn.supervisors",
+)
+
+def _keep_hidden(mod_name: str) -> bool:
+    if any(mod_name == p or mod_name.startswith(p + ".") for p in EXCLUDED_SUBMODULE_PREFIXES):
+        return False
+    return not (mod_name.endswith(".tests") or ".tests." in mod_name)
+
 for package in ("uvicorn", "webview", "imapclient"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
-        datas += pkg_datas
+        datas += [item for item in pkg_datas if "tests" not in str(item[0]).lower()]
         binaries += pkg_binaries
-        hiddenimports += pkg_hidden
+        hiddenimports += [m for m in pkg_hidden if _keep_hidden(m)]
     except Exception:
-        hiddenimports += collect_submodules(package)
+        hiddenimports += [m for m in collect_submodules(package) if _keep_hidden(m)]
 
 a = Analysis(
     ["desktop.py"],
@@ -38,7 +58,35 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["pytest", "ruff", "tkinter", "matplotlib", "numpy", "pandas"],
+    excludes=[
+        "pytest",
+        "ruff",
+        "tkinter",
+        "matplotlib",
+        "numpy",
+        "pandas",
+        "PyQt5",
+        "PyQt6",
+        "PySide2",
+        "PySide6",
+        "gi",
+        "gtk",
+        "objc",
+        "AppKit",
+        "Foundation",
+        "WebKit",
+        "cefpython3",
+        "uvloop",
+        "watchfiles",
+        "PIL.ImageTk",
+        "PIL.ImageQt",
+        "imapclient.tests",
+        "webview.platforms.cocoa",
+        "webview.platforms.gtk",
+        "webview.platforms.qt",
+        "webview.platforms.android",
+        "webview.platforms.cef",
+    ],
     noarchive=False,
     optimize=0,
 )
