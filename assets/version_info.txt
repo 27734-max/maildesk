@@ -1,7 +1,7 @@
-VSVersionInfo(
+﻿VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 1, 1, 0),
-    prodvers=(1, 1, 1, 0),
+    filevers=(1, 1, 2, 0),
+    prodvers=(1, 1, 2, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'MailDesk'),
           StringStruct('FileDescription', 'MailDesk - Local multi-account mail client'),
-          StringStruct('FileVersion', '1.1.1'),
+          StringStruct('FileVersion', '1.1.2'),
           StringStruct('InternalName', 'MailDesk'),
           StringStruct('LegalCopyright', 'Copyright (c) 2026'),
           StringStruct('OriginalFilename', 'MailDesk.exe'),
           StringStruct('ProductName', 'MailDesk'),
-          StringStruct('ProductVersion', '1.1.1')
+          StringStruct('ProductVersion', '1.1.2')
         ]
       )
     ]),

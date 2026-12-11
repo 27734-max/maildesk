@@ -1,6 +1,5 @@
 import { api } from './api.js';
 import {
-  AVATAR_PALETTES,
   FOLDER_ORDER,
   PROVIDER_ORDER,
   UNIFIED_ID,
@@ -19,7 +18,7 @@ export function esc(value) {
   }[char]));
 }
 
-export function safeColor(value, fallback = '#0e6b5b') {
+export function safeColor(value, fallback = '#185C4B') {
   return /^#[0-9a-f]{6}$/i.test(String(value || '')) ? value : fallback;
 }
 
@@ -46,8 +45,8 @@ export function initials(value) {
 }
 
 export function avatarStyle(seed) {
-  const palette = AVATAR_PALETTES[hashString(seed) % AVATAR_PALETTES.length];
-  return `--avatar-bg:${palette[0]};--avatar-ink:${palette[1]}`;
+  const tone = ['surface-well', 'chip-sage', 'chip-mist'][hashString(seed) % 3];
+  return `--avatar-bg:color-mix(in srgb, var(--${tone}) 45%, var(--surface-soft));--avatar-ink:var(--ink-soft)`;
 }
 
 export function firstAddress(addresses) {
@@ -132,7 +131,7 @@ export function updateAccountConnection(accountId, { error = null, account = nul
 
 export function providerByKey(key) {
   return state.providers.find((provider) => provider.key === key) || {
-    key: key || 'custom', label: key || '邮箱', short: 'MAIL', color: '#0e6b5b',
+    key: key || 'custom', label: key || '邮箱', short: 'MAIL', color: '#185C4B',
     auth_modes: ['password'], default_auth: 'password', help: 'custom',
   };
 }
@@ -345,7 +344,7 @@ export function applyTheme(pref = getThemePreference(), { persist = false } = {}
   document.documentElement.dataset.theme = resolved;
   const themeMeta = document.querySelector('meta[name="theme-color"]');
   if (themeMeta) {
-    themeMeta.setAttribute('content', resolved === 'dark' ? '#0f1714' : '#0e6b5b');
+    themeMeta.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue(resolved === 'dark' ? '--paper' : '--accent').trim());
   }
   const button = $('#railTheme');
   if (button) {
@@ -365,7 +364,22 @@ export function applyTheme(pref = getThemePreference(), { persist = false } = {}
       }
     } catch { /* ignore */ }
   }
+  if (state.desktop) {
+    reportDesktopTheme(resolved);
+  }
   return resolved;
+}
+
+export async function reportDesktopTheme(theme = resolveTheme()) {
+  if (!state.desktop) return;
+  try {
+    await api('/api/desktop/theme', {
+      method: 'POST',
+      body: { theme: theme === 'dark' ? 'dark' : 'light' },
+    });
+  } catch {
+    // Best-effort native title bar sync; never disrupt UI flows.
+  }
 }
 
 export function cycleTheme() {

@@ -75,6 +75,114 @@ def _configure_logging(
     return handler
 
 
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+_DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19
+_DWMWA_CAPTION_COLOR = 35
+_DWMWA_TEXT_COLOR = 36
+# COLORREF is 0x00BBGGRR
+_CAPTION_DARK_COLORREF = 0x00171919   # #191917
+_CAPTION_LIGHT_COLORREF = 0x00EEF3F5  # #F5F3EE
+_TEXT_DARK_COLORREF = 0x00DCE3E6      # #E6E3DC
+_TEXT_LIGHT_COLORREF = 0x00232526     # #262523
+
+
+def _find_window_hwnd(window) -> int:
+    """Resolve the native Win32 HWND for a pywebview window."""
+    if os.name != "nt" or window is None:
+        return 0
+    try:
+        native = getattr(window, "native", None)
+        handle = getattr(native, "Handle", None) if native is not None else None
+        if handle is not None:
+            to_int64 = getattr(handle, "ToInt64", None)
+            if callable(to_int64):
+                hwnd = int(to_int64())
+                if hwnd:
+                    return hwnd
+            hwnd = int(handle)
+            if hwnd:
+                return hwnd
+    except (AttributeError, TypeError, ValueError, OSError):
+        logger.debug("Could not read native HWND from pywebview handle", exc_info=True)
+    try:
+        title = getattr(window, "title", None) or APP_TITLE
+        hwnd = int(ctypes.windll.user32.FindWindowW(None, str(title)) or 0)
+        if hwnd:
+            return hwnd
+    except (AttributeError, OSError, ValueError):
+        logger.debug("FindWindowW lookup failed", exc_info=True)
+    try:
+        from ctypes import wintypes
+
+        target_pid = os.getpid()
+        found = [0]
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_cb(hwnd, _lparam):
+            pid = wintypes.DWORD()
+            ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == target_pid and ctypes.windll.user32.IsWindowVisible(hwnd):
+                length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+                if length > 0:
+                    found[0] = int(hwnd)
+                    return False
+            return True
+
+        ctypes.windll.user32.EnumWindows(_enum_cb, 0)
+        return found[0]
+    except (AttributeError, OSError, ValueError):
+        logger.debug("EnumWindows HWND lookup failed", exc_info=True)
+        return 0
+
+
+def _set_window_dark_titlebar(window, dark: bool) -> bool:
+    """Sync Windows DWM native title bar appearance with the active app theme."""
+    if os.name != "nt":
+        return False
+    hwnd = _find_window_hwnd(window)
+    if not hwnd:
+        return False
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        use_dark = ctypes.c_int(1 if dark else 0)
+        applied = False
+        for attr in (
+            _DWMWA_USE_IMMERSIVE_DARK_MODE,
+            _DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+        ):
+            res = dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_uint(attr),
+                ctypes.byref(use_dark),
+                ctypes.sizeof(use_dark),
+            )
+            if res == 0:
+                applied = True
+                break
+        # Windows 11 (22000+): tint caption & text to match MailDesk's gentle palette.
+        caption = ctypes.c_uint(
+            _CAPTION_DARK_COLORREF if dark else _CAPTION_LIGHT_COLORREF
+        )
+        dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            ctypes.c_uint(_DWMWA_CAPTION_COLOR),
+            ctypes.byref(caption),
+            ctypes.sizeof(caption),
+        )
+        text = ctypes.c_uint(_TEXT_DARK_COLORREF if dark else _TEXT_LIGHT_COLORREF)
+        dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            ctypes.c_uint(_DWMWA_TEXT_COLOR),
+            ctypes.byref(text),
+            ctypes.sizeof(text),
+        )
+        return applied
+    except (AttributeError, OSError, ValueError):
+        logger.debug("Could not update DWM title bar theme", exc_info=True)
+        return False
+
+
 def _wake_window(window) -> None:
     """Show and restore the desktop window (e.g. from tray or second launch)."""
     window.show()
@@ -90,7 +198,7 @@ def _request_wake(port: int, timeout: float = 2.0) -> bool:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with _LOOPBACK_OPENER.open(req, timeout=timeout) as response:
             payload = json.loads(response.read(512).decode("utf-8", "replace"))
         return bool(isinstance(payload, dict) and payload.get("woken"))
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
@@ -126,7 +234,7 @@ def _release_single_instance_mutex(handle: object | None) -> None:
 
 def _is_health_ready(port: int) -> bool:
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1.0) as response:
+        with _LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/healthz", timeout=1.0) as response:
             payload = response.read(256).decode("utf-8", "replace")
         return '"app":"MailDesk"' in payload.replace(" ", "")
     except (urllib.error.URLError, TimeoutError, OSError):
@@ -509,10 +617,20 @@ def main() -> int:
             min_size=(min(1080, window_width), min(700, window_height)),
             resizable=True,
             text_select=True,
-            background_color="#edf2f0",
+            background_color="#f5f3ee",
         )
         if application is not None:
             application.state.wake_callback = lambda: _wake_window(window)
+            application.state.theme_callback = lambda theme: _set_window_dark_titlebar(
+                window, str(theme).strip().lower() == "dark"
+            )
+
+        def sync_initial_theme() -> None:
+            try:
+                active = window.evaluate_js("document.documentElement.dataset.theme || 'light'")
+                _set_window_dark_titlebar(window, str(active).strip().lower() == "dark")
+            except Exception:
+                logger.debug("Could not sync initial window title bar theme", exc_info=True)
 
         def log_viewport() -> None:
             try:
@@ -526,7 +644,11 @@ def main() -> int:
             except Exception:
                 logger.debug("Could not read desktop viewport", exc_info=True)
 
-        window.events.loaded += lambda: threading.Timer(1.2, log_viewport).start()
+        def on_loaded() -> None:
+            sync_initial_theme()
+            threading.Timer(1.2, log_viewport).start()
+
+        window.events.loaded += on_loaded
 
         exit_requested = {"value": False}
 
@@ -619,6 +741,7 @@ def main() -> int:
         if application is not None:
             application.state.wake_callback = None
             application.state.tray_status_callback = None
+            application.state.theme_callback = None
         if tray is not None:
             tray.stop()
         if server_thread:

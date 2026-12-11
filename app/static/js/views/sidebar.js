@@ -187,7 +187,6 @@ export function renderUnifiedSidebar(container) {
   }).join('');
   container.innerHTML = `
     <div class="account-head">
-      <div class="account-kicker"><span class="dot"></span>ALL MAILBOXES</div>
       <div class="account-head-row">
         <div class="account-title">
           <div class="account-name">统一收件箱</div>

@@ -131,6 +131,10 @@ class TrayStateRequest(BaseModel):
     latest_sender: str | None = None
 
 
+class DesktopThemeRequest(BaseModel):
+    theme: str = "light"
+
+
 class OAuthStartRequest(BaseModel):
     client_id: str | None = ""
     client_secret: str | None = ""
@@ -459,6 +463,18 @@ def create_app(*, testing: bool = False) -> FastAPI:
             except Exception:
                 logger.debug("Desktop tray status callback failed", exc_info=True)
         return {"ok": True, "notified": notified}
+
+    @app.post("/api/desktop/theme")
+    def desktop_theme(payload: DesktopThemeRequest) -> dict[str, Any]:
+        theme = "dark" if str(payload.theme or "").strip().lower() == "dark" else "light"
+        callback = getattr(app.state, "theme_callback", None)
+        applied = False
+        if callable(callback):
+            try:
+                applied = bool(callback(theme))
+            except Exception:
+                logger.debug("Desktop theme callback failed", exc_info=True)
+        return {"ok": True, "theme": theme, "applied": applied}
 
     @app.get("/api/desktop/actions")
     def desktop_actions() -> dict[str, Any]:

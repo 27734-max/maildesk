@@ -3,10 +3,11 @@ import {
   $,
   esc,
   icon,
-  providerByKey,
   providerOrdered,
   providerStripName,
+  reportDesktopTheme,
   reportDesktopTrayState,
+  resolveTheme,
   safeColor,
 } from '../utils.js';
 import { renderRail } from './sidebar.js';
@@ -18,6 +19,7 @@ export function applyBootstrapData(data) {
   state.version = data.version || state.version;
   state.dataDir = data.data_dir || '';
   state.desktop = Boolean(data.desktop);
+  if (state.desktop) reportDesktopTheme(resolveTheme());
   renderRail();
   updateDocumentTitle();
 }
@@ -71,10 +73,6 @@ export function renderOnboarding() {
   const strip = providers.map((provider) => `
     <span class="provider-dot"><i style="--dot:${safeColor(provider.color)}"></i>${esc(providerStripName(provider))}</span>
   `).join('<span class="provider-sep"></span>');
-  const gmail = providerByKey('gmail');
-  const outlook = providerByKey('outlook');
-  const qq = providerByKey('qq');
-  const netease = providerByKey('163');
   onboarding.innerHTML = `
     <header class="onboarding-header">
       <div class="onboarding-brand">
@@ -88,7 +86,6 @@ export function renderOnboarding() {
     </header>
     <main class="onboarding-main">
       <section class="hero">
-        <div class="eyebrow">LOCAL-FIRST MAIL CLIENT</div>
         <h1>把 Gmail、QQ、<br>网易和 Outlook，<br>收进<span class="accent-word">一个窗口</span>。</h1>
         <p class="hero-lede">
           在一处查看、搜索和回复所有邮箱。邮件从你的电脑直接连接邮箱服务商，
@@ -113,22 +110,9 @@ export function renderOnboarding() {
         </div>
       </section>
       <section class="hero-visual" aria-hidden="true">
-        <div class="visual-orbit"></div>
-        <div class="floating-accounts">
-          <div class="floating-avatar-stack">
-            <span class="floating-avatar" style="background:${safeColor(gmail.color)}">G</span>
-            <span class="floating-avatar" style="background:${safeColor(outlook.color)}">O</span>
-            <span class="floating-avatar" style="background:${safeColor(qq.color)}">Q</span>
-            <span class="floating-avatar" style="background:${safeColor(netease.color)}">163</span>
-          </div>
-          <div class="floating-text"><strong>4 个邮箱</strong><span>已在这台电脑连接</span></div>
-          <span class="floating-check">${icon('check')}</span>
-        </div>
+        <div class="preview-deck">
         <div class="preview-window">
-          <div class="preview-chrome">
-            <span class="preview-dot"></span><span class="preview-dot"></span><span class="preview-dot"></span>
-            <span class="preview-title">MAILDESK · INBOX</span>
-          </div>
+          <div class="preview-chrome"><strong>MailDesk</strong><span>统一邮箱 · 预览</span></div>
           <div class="preview-body">
             <div class="preview-nav">
               <span class="preview-account">M</span>
@@ -140,35 +124,17 @@ export function renderOnboarding() {
             <div class="preview-list">
               <div class="preview-list-header">
                 <span class="preview-list-title">收件箱</span>
-                <span class="preview-list-sub">Today</span>
+                <span class="preview-list-sub">今天</span>
               </div>
-              <div class="preview-mail active">
-                <span class="preview-avatar" style="--av:#0e6b5b">L</span>
-                <div><div class="preview-line dark"></div><div class="preview-line"></div><div class="preview-line tiny"></div></div>
-              </div>
-              <div class="preview-mail">
-                <span class="preview-avatar" style="--av:#c4633f">A</span>
-                <div><div class="preview-line dark"></div><div class="preview-line short"></div><div class="preview-line tiny"></div></div>
-              </div>
-              <div class="preview-mail">
-                <span class="preview-avatar">J</span>
-                <div><div class="preview-line dark"></div><div class="preview-line"></div><div class="preview-line tiny"></div></div>
-              </div>
-              <div class="preview-mail">
-                <span class="preview-avatar">K</span>
-                <div><div class="preview-line dark"></div><div class="preview-line short"></div><div class="preview-line tiny"></div></div>
-              </div>
+              <div class="preview-mail active"><span class="preview-avatar">L</span><div><strong>林禾</strong><span>周五的设计校样</span></div></div>
+              <div class="preview-mail"><span class="preview-avatar">A</span><div><strong>Alex</strong><span>会议纪要与下一步</span></div></div>
+              <div class="preview-mail"><span class="preview-avatar">J</span><div><strong>江宜</strong><span>已收到你的附件</span></div></div>
+              <div class="preview-mail"><span class="preview-avatar">K</span><div><strong>工作室</strong><span>下周日程确认</span></div></div>
             </div>
           </div>
         </div>
-        <div class="preview-compose">
-          <div class="line"></div><div class="line"></div><div class="line short"></div>
-          <span class="send-pill"><i></i>直接回复</span>
         </div>
-        <div class="floating-note">
-          <div class="note-label">PRIVATE BY DEFAULT</div>
-          <p>邮件留在这台电脑上。</p>
-        </div>
+        <span class="deck-caption">${icon('lock')}凭据由 Windows 本地加密</span>
       </section>
     </main>`;
 }

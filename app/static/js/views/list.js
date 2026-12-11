@@ -315,8 +315,8 @@ export function renderMessageList(options = {}) {
         <span class="sender-avatar" style="${avatarStyle(senderSeed)}">${esc(initials(sender))}</span>
         <div class="message-body">
           <div class="message-meta-row">
-            ${isUnified() ? `<span class="message-account-dot" style="--account-color:${safeColor(message.account_color)}" title="${esc(message.account_email || '')}"></span>` : ''}
             <span class="sender">${esc(sender)}</span>
+            ${isUnified() ? `<span class="message-account-dot" style="--account-color:${safeColor(message.account_color)}" title="${esc(message.account_email || '')}"></span>` : ''}
             <time class="message-date" datetime="${esc(dateIso)}">${esc(formatListDate(message.date_ts))}</time>
           </div>
           <div class="message-subject-row">

@@ -33,7 +33,7 @@ _EMAIL_FRAME_CSS = """
     display: flow-root;
     padding: 0 2px 12px;
     font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
-    font-size: 15px; line-height: 1.72; color: #26332d;
+    font-size: 15px; line-height: 1.72; color: #2E2D2A;
     word-wrap: break-word; overflow-wrap: anywhere;
     overflow-x: auto;
     -webkit-font-smoothing: antialiased;
@@ -41,32 +41,32 @@ _EMAIL_FRAME_CSS = """
   .maildesk-body img { max-width: 100% !important; height: auto !important; border: 0; }
   .maildesk-body table { max-width: 100% !important; border-collapse: collapse; }
   .maildesk-body td, .maildesk-body th { max-width: 100%; }
-  .maildesk-body a { color: #0e6b5b; text-decoration: underline; text-underline-offset: 2px; }
-  .maildesk-body a:hover { color: #094f43; }
+  .maildesk-body a { color: #2A6E5C; text-decoration: underline; text-underline-offset: 2px; }
+  .maildesk-body a:hover { color: #205849; }
   .maildesk-body blockquote {
     margin: 0 0 12px; padding: 2px 0 2px 14px;
-    border-left: 2.5px solid #d8d2c6; color: #68746d;
+    border-left: 2.5px solid #D3CEC5; color: #6C6963;
   }
   .maildesk-body pre, .maildesk-body code { font-family: "Cascadia Code", Consolas, "Courier New", monospace; font-size: 12.5px; }
-  .maildesk-body pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f7f4ec; padding: 12px 14px; border-radius: 8px; }
+  .maildesk-body pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #F0EDE6; padding: 12px 14px; border-radius: 8px; }
   .maildesk-body .plain-body { margin: 0; padding: 0; background: transparent; border-radius: 0; font-family: inherit; font-size: 15px; line-height: 1.8; }
-  .maildesk-body hr { border: 0; border-top: 1px solid #e7e1d5; margin: 18px 0; }
-  .maildesk-body h1, .maildesk-body h2, .maildesk-body h3, .maildesk-body h4 { line-height: 1.4; color: #1f2c26; }
+  .maildesk-body hr { border: 0; border-top: 1px solid #E4E0D8; margin: 18px 0; }
+  .maildesk-body h1, .maildesk-body h2, .maildesk-body h3, .maildesk-body h4 { line-height: 1.4; color: #262523; }
   .maildesk-body h1 { font-size: 24px; } .maildesk-body h2 { font-size: 20px; } .maildesk-body h3 { font-size: 17px; }
   .maildesk-body p { margin-top: 0; }
-  .maildesk-body ::selection { background: #cfe6dc; }
+  .maildesk-body ::selection { background: #DFECE6; }
 """
 
 _EMAIL_FRAME_DARK_CSS = """
   :root { color-scheme: dark; }
-  .maildesk-body { color: #dce7e2; }
-  .maildesk-body h1, .maildesk-body h2, .maildesk-body h3, .maildesk-body h4 { color: #eef5f2; }
-  .maildesk-body a { color: #5fd1b8; }
-  .maildesk-body a:hover { color: #8ce3cf; }
-  .maildesk-body blockquote { border-left-color: #365048; color: #9db2aa; }
-  .maildesk-body pre { background: #1c2824; color: #dce7e2; }
-  .maildesk-body hr { border-top-color: #2c3e38; }
-  .maildesk-body ::selection { background: #21594b; color: #f2faf7; }
+  .maildesk-body { color: #D8D4CC; }
+  .maildesk-body h1, .maildesk-body h2, .maildesk-body h3, .maildesk-body h4 { color: #E6E3DC; }
+  .maildesk-body a { color: #6FB59F; }
+  .maildesk-body a:hover { color: #8DC9B6; }
+  .maildesk-body blockquote { border-left-color: #46433D; color: #9A968E; }
+  .maildesk-body pre { background: #272623; color: #D8D4CC; }
+  .maildesk-body hr { border-top-color: #34322E; }
+  .maildesk-body ::selection { background: #213730; color: #E6E3DC; }
 """
 
 _LOOPBACK_ORIGIN_RE = re.compile(
