@@ -8,6 +8,7 @@
 
 - GitHub 仓库：<https://github.com/RuiiMos/maildesk>
 - 下载构建：<https://github.com/RuiiMos/maildesk/releases>
+- 开源许可证：MIT，详见 [`LICENSE`](LICENSE)。
 
 ![统一收件箱与阅读界面](docs/screenshot-unified.png)
 

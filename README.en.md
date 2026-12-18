@@ -8,6 +8,7 @@ MailDesk connects directly to your configured mail providers over IMAP, SMTP, an
 
 - GitHub repository: <https://github.com/RuiiMos/maildesk>
 - Windows downloads: <https://github.com/RuiiMos/maildesk/releases>
+- License: MIT. See [`LICENSE`](LICENSE).
 
 ![Unified inbox and message reader](docs/screenshot-unified.png)
 
