@@ -6,8 +6,8 @@
 
 邮件通过 IMAP / SMTP 由这台电脑直接连接邮箱服务商，**不经过任何中转服务器**。账户凭据、邮件缓存和 OAuth 令牌只保存在本机。
 
-- GitHub 仓库：<https://github.com/27734-max/maildesk>
-- 下载构建：<https://github.com/27734-max/maildesk/releases>
+- GitHub 仓库：<https://github.com/RuiiMos/maildesk>
+- 下载构建：<https://github.com/RuiiMos/maildesk/releases>
 
 ![统一收件箱与阅读界面](docs/screenshot-unified.png)
 
@@ -34,7 +34,7 @@
 
 双击 **`MailDesk.exe`**。这是一个原生窗口应用，不需要安装 Python，也不会弹出批处理控制台。
 
-也可以从 [Releases](https://github.com/27734-max/maildesk/releases) 下载最新构建。
+也可以从 [Releases](https://github.com/RuiiMos/maildesk/releases) 下载最新构建。
 
 系统要求：
 

@@ -6,8 +6,8 @@ A **native Windows desktop email client** that brings Gmail, Outlook, QQ Mail, N
 
 MailDesk connects directly to your configured mail providers over IMAP, SMTP, and OAuth. **It has no MailDesk relay or cloud service.** Account credentials and mail data stay on this computer.
 
-- GitHub repository: <https://github.com/27734-max/maildesk>
-- Windows downloads: <https://github.com/27734-max/maildesk/releases>
+- GitHub repository: <https://github.com/RuiiMos/maildesk>
+- Windows downloads: <https://github.com/RuiiMos/maildesk/releases>
 
 ![Unified inbox and message reader](docs/screenshot-unified.png)
 
@@ -33,7 +33,7 @@ MailDesk connects directly to your configured mail providers over IMAP, SMTP, an
 
 ### Run the Windows application
 
-Download `MailDesk.exe` from [Releases](https://github.com/27734-max/maildesk/releases) and double-click it. Python is not required.
+Download `MailDesk.exe` from [Releases](https://github.com/RuiiMos/maildesk/releases) and double-click it. Python is not required.
 
 Requirements
 
