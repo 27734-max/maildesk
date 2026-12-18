@@ -4,7 +4,7 @@
 
 邮件通过 IMAP / SMTP 由这台电脑直接连接邮箱服务商，**不经过任何中转服务器**。账户凭据、邮件缓存和 OAuth 令牌只保存在本机。
 
-- 私有仓库：<https://github.com/27734-max/maildesk>
+- GitHub 仓库：<https://github.com/27734-max/maildesk>
 - 下载构建：<https://github.com/27734-max/maildesk/releases>
 
 ![统一收件箱与阅读界面](docs/screenshot-unified.png)

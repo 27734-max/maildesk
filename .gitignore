@@ -21,3 +21,4 @@ build*.log
 *.lnk
 dsh-logs/
 .DS_Store
+dsh-session-*.zip
