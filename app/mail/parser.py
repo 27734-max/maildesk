@@ -12,6 +12,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email import policy
+from email.feedparser import BytesFeedParser
 from email.header import decode_header, make_header
 from email.message import Message
 from email.parser import BytesParser
@@ -26,6 +27,37 @@ from app.config import MAX_BODY_CACHE_BYTES
 
 ADDRESS_HEADERS = ("From", "To", "Cc", "Reply-To")
 logger = logging.getLogger("maildesk.parser")
+
+
+MAX_MIME_DEPTH = 40
+MAX_MIME_PARTS = 1000
+MAX_STYLESHEET_CHARS = 256 * 1024
+MAX_CSS_DEPTH = 16
+
+
+class _LimitedMimeParser(BytesFeedParser):
+    """Stop before the stdlib's recursive MIME parser exhausts its stack."""
+
+    def __init__(self) -> None:
+        self._parts_seen = 0
+        super().__init__(policy=policy.default)
+
+    def _new_message(self) -> None:
+        # BytesFeedParser creates a message before descending into each part.
+        # Checking its active stack here bounds work during parsing, rather
+        # than walking an already allocated, potentially hostile MIME tree.
+        if len(self._msgstack) >= MAX_MIME_DEPTH or self._parts_seen >= MAX_MIME_PARTS:
+            raise ValueError("邮件 MIME 结构过于复杂，无法安全解析。")
+        self._parts_seen += 1
+        super()._new_message()
+
+
+def _parse_mime_message(raw: bytes) -> Message:
+    if len(raw) > MAX_BODY_CACHE_BYTES:
+        raise ValueError("邮件内容过大，暂时无法在应用内解析。")
+    feed = _LimitedMimeParser()
+    feed.feed(raw)
+    return feed.close()
 
 
 # ---------------------------------------------------------------------------
@@ -318,7 +350,7 @@ def _preview_from_partial(partial: bytes, message: Message) -> str:
 def bodystructure_has_attachment(structure: Any) -> bool:
     """Best-effort attachment detection from an IMAP BODYSTRUCTURE response."""
     try:
-        return bool(_scan_bodystructure(structure))
+        return bool(_scan_bodystructure(structure, budget=[MAX_MIME_PARTS]))
     except (ValueError, TypeError, IndexError, KeyError):
         return False
 
@@ -364,14 +396,21 @@ def _find_disposition(part: Any) -> Any:
     return None
 
 
-def _scan_bodystructure(part: Any) -> bool:
+def _scan_bodystructure(
+    part: Any, depth: int = 0, budget: list[int] | None = None
+) -> bool:
+    if budget is None:
+        budget = [MAX_MIME_PARTS]
+    if depth >= MAX_MIME_DEPTH or budget[0] <= 0:
+        return False
+    budget[0] -= 1
     if not isinstance(part, (tuple, list)) or not part:
         return False
     if isinstance(part[0], (tuple, list)):
         for child in part:
             if not isinstance(child, (tuple, list)):
                 break
-            if _scan_bodystructure(child):
+            if _scan_bodystructure(child, depth + 1, budget):
                 return True
         return False
     ctype = ""
@@ -658,8 +697,6 @@ def _is_safe_css_url(raw_url: str, *, allow_remote: bool) -> bool:
         return False
     if compact.startswith("cid:"):
         return True
-    if compact.startswith("/api/messages/"):
-        return True
     if compact.startswith("data:"):
         return bool(_CSS_SAFE_DATA_IMG_RE.match(compact))
     if compact.startswith(("http://", "https://", "//")):
@@ -667,7 +704,7 @@ def _is_safe_css_url(raw_url: str, *, allow_remote: bool) -> bool:
     # Unknown schemes (e.g. ftp:, gopher:) are rejected.
     if re.match(r"^[a-z][a-z0-9+.-]*:", compact):
         return False
-    return allow_remote
+    return False
 
 
 def _split_css_tokens(text: str, delimiter: str) -> list[str]:
@@ -746,12 +783,9 @@ def _sanitize_css_declarations(decls: str, *, allow_remote: bool = True) -> str:
             for m in urls
         ):
             continue
-        if (
-            not allow_remote
-            and _CSS_IMAGE_SET_RE.search(val_decoded)
-            and re.search(r"""(?i)(?:https?:)?//""", val_decoded)
-        ):
-            # image-set("https://..." 1x) can fetch remote URLs without url().
+        if _CSS_IMAGE_SET_RE.search(val_decoded):
+            # image-set accepts bare string URLs. Drop it rather than allowing
+            # unvalidated relative paths to reach the local application.
             continue
         kept.append(f"{prop_norm}: {val}")
     return "; ".join(kept)
@@ -844,9 +878,15 @@ def _find_semicolon_or_brace(text: str, start: int) -> tuple[int, str]:
 
 
 def sanitize_stylesheet(
-    css: str, *, allow_remote: bool = True, scope: str | None = ".maildesk-body"
+    css: str,
+    *,
+    allow_remote: bool = True,
+    scope: str | None = ".maildesk-body",
+    _depth: int = 0,
 ) -> str:
     """Strip dangerous CSS constructs and scope selectors to the email container."""
+    if len(css) > MAX_STYLESHEET_CHARS or _depth >= MAX_CSS_DEPTH:
+        return ""
     text = _strip_css_comments(css or "")
     out: list[str] = []
     i = 0
@@ -877,14 +917,14 @@ def sanitize_stylesheet(
                 continue
             if at_name in {"@media", "@supports", "@layer", "@container"}:
                 cleaned_inner = sanitize_stylesheet(
-                    inner, allow_remote=allow_remote, scope=scope
+                    inner, allow_remote=allow_remote, scope=scope, _depth=_depth + 1
                 )
                 if cleaned_inner:
                     out.append(f"{prelude} {{\n{cleaned_inner}\n}}")
                 continue
             if at_name in {"@keyframes", "@-webkit-keyframes"}:
                 cleaned_inner = sanitize_stylesheet(
-                    inner, allow_remote=allow_remote, scope=None
+                    inner, allow_remote=allow_remote, scope=None, _depth=_depth + 1
                 )
                 if cleaned_inner:
                     out.append(f"{prelude} {{\n{cleaned_inner}\n}}")
@@ -964,7 +1004,9 @@ def _cid_is_referenced(cid: str, refs: set[str]) -> bool:
     return norm in refs or unquote(norm) in refs
 
 
-def _attribute_filter(tag: str, attr: str, value: str) -> str | None:
+def _attribute_filter(
+    tag: str, attr: str, value: str, *, allow_remote: bool = True
+) -> str | None:
     lower = (value or "").strip().lower()
     if (
         tag == "a"
@@ -974,17 +1016,22 @@ def _attribute_filter(tag: str, attr: str, value: str) -> str | None:
         return None
     if attr == "target":
         return None
-    if (
-        tag == "img"
-        and attr == "src"
-        and lower.startswith(("javascript:", "vbscript:", "file:"))
-    ):
+    if tag == "img" and attr == "src":
+        # Relative paths resolve against the privileged application origin.
+        # Only CID images (rewritten after sanitization), raster data images,
+        # and explicitly enabled absolute web images may load automatically.
+        if lower.startswith("cid:"):
+            return value
+        if _CSS_SAFE_DATA_IMG_RE.match(lower):
+            return value
+        if allow_remote and lower.startswith(("http://", "https://", "//")):
+            return value
         return None
     if attr == "id":
         # Avoid IDs from the email interfering with the host document.
         return None
     if attr == "style":
-        return sanitize_inline_style(value, allow_remote=True)
+        return sanitize_inline_style(value, allow_remote=allow_remote)
     return value
 
 
@@ -994,19 +1041,21 @@ def has_remote_images(html: str | None) -> bool:
     return bool(REMOTE_IMG_RE.search(html) or REMOTE_CSS_URL_RE.search(html))
 
 
-def sanitize_html(html: str) -> str:
+def sanitize_html(html: str, *, allow_remote: bool = True) -> str:
     try:
         cleaned = nh3.clean(
             html,
             tags=ALLOWED_TAGS,
             attributes=ALLOWED_ATTRS,
-            attribute_filter=_attribute_filter,
+            attribute_filter=lambda tag, attr, value: _attribute_filter(
+                tag, attr, value, allow_remote=allow_remote
+            ),
             clean_content_tags=CLEAN_CONTENT_TAGS,
             url_schemes={"http", "https", "mailto", "tel", "data", "cid"},
             link_rel="noopener noreferrer nofollow",
             strip_comments=True,
         )
-        cleaned = sanitize_email_styles(cleaned, allow_remote=True)
+        cleaned = sanitize_email_styles(cleaned, allow_remote=allow_remote)
     except (ValueError, TypeError, RuntimeError):
         cleaned = html_module.escape(html)
     return cleaned.strip()
@@ -1106,7 +1155,7 @@ def parse_summary(
 def parse_raw_message(raw: bytes) -> ParsedBody:
     if len(raw) > MAX_BODY_CACHE_BYTES:
         raise ValueError("邮件内容过大，暂时无法在应用内打开。")
-    message = BytesParser(policy=policy.default).parsebytes(raw)
+    message = _parse_mime_message(raw)
     html_candidates: list[str] = []
     plain_candidates: list[str] = []
     part_entries: list[tuple[PartInfo, str, str, str, str]] = []
@@ -1220,7 +1269,7 @@ def parse_raw_message(raw: bytes) -> ParsedBody:
 
 def _part_at(raw: bytes, part_number: str) -> Message | None:
     """Return the MIME part with the given IMAP part number, if present."""
-    message = BytesParser(policy=policy.default).parsebytes(raw)
+    message = _parse_mime_message(raw)
     for info in iter_mime_parts(message):
         if info.number == part_number:
             return info.part
@@ -1237,7 +1286,7 @@ def attachment_payload(raw: bytes, part_number: str) -> bytes:
 
 
 def attachment_from_raw(raw: bytes, index: int) -> tuple[dict[str, Any], bytes]:
-    message = BytesParser(policy=policy.default).parsebytes(raw)
+    message = _parse_mime_message(raw)
     parts = list(iter_mime_parts(message))
     html_body = ""
     for info in parts:

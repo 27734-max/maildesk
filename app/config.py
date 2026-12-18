@@ -124,7 +124,7 @@ def _migrate_legacy_data() -> None:
         if not (legacy / "maildesk.db").is_file():
             continue
         try:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
             for item in legacy.iterdir():
                 if item.name in {"webview", "maildesk.log"}:
                     continue
@@ -160,8 +160,8 @@ def ensure_dirs() -> None:
         if _ENSURED:
             return
         _migrate_legacy_data()
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        RAW_DIR.mkdir(parents=True, exist_ok=True)
+        DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        RAW_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         _ENSURED = True
 
 

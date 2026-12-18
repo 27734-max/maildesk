@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from app import db
-from app.config import MAX_INLINE_IMAGE_BYTES, MAX_INLINE_TOTAL_BYTES, RAW_DIR
+from app.config import MAX_BODY_CACHE_BYTES, MAX_INLINE_IMAGE_BYTES, MAX_INLINE_TOTAL_BYTES, RAW_DIR
 from app.mail import imap
 from app.mail.errors import MailError
 from app.mail.parser import attachment_from_raw, attachment_payload, parse_raw_message
@@ -194,7 +194,9 @@ def open_message(message_id: str, *, mark_read: bool = True) -> dict[str, Any]:
                 hint="点击刷新重新同步该文件夹。",
                 status_code=409,
             )
-        raw, server_flags = imap.get_raw_message(client, int(row["uid"]))
+        raw, server_flags = imap.get_raw_message(
+            client, int(row["uid"]), max_bytes=MAX_BODY_CACHE_BYTES
+        )
         flag_warning = None
         flags = list(server_flags)
         if mark_read and not any(flag.lower() == "\\seen" for flag in flags):
@@ -437,15 +439,39 @@ def delete_message(message_id: str, *, permanent: bool = False) -> dict[str, Any
     )
 
 
-def _ensure_raw_bytes(row: dict[str, Any], account: dict[str, Any]) -> bytes:
+def _cached_raw_path(row: dict[str, Any]) -> Path | None:
     raw_path = row.get("raw_path")
-    if raw_path:
-        path = Path(raw_path)
-        if path.exists() and path.is_file():
-            try:
-                return path.read_bytes()
-            except OSError:
-                logger.debug("Could not read cached raw file %s", path, exc_info=True)
+    safe_account = SAFE_ID_RE.sub("", str(row.get("account_id") or ""))
+    if not raw_path or not safe_account:
+        return None
+    try:
+        raw_root = RAW_DIR.resolve()
+        account_root = (raw_root / safe_account).resolve()
+        resolved = Path(str(raw_path)).resolve()
+        if (
+            account_root.is_relative_to(raw_root)
+            and resolved.is_relative_to(account_root)
+            and resolved.suffix.lower() == ".eml"
+            and resolved.is_file()
+        ):
+            return resolved
+    except (OSError, ValueError, RuntimeError):
+        logger.debug("Invalid raw cache path", exc_info=True)
+    return None
+
+
+def _ensure_raw_bytes(
+    row: dict[str, Any], account: dict[str, Any], *, max_bytes: int | None = None
+) -> bytes:
+    path = _cached_raw_path(row)
+    if path is not None:
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
+            imap._check_raw_size(len(raw), max_bytes)
+            return raw
+        except OSError:
+            logger.debug("Could not read cached raw file", exc_info=True)
     with imap.imap_session(account) as client:
         uidvalidity = imap.select_folder(client, row["folder"], readonly=True)
         if (
@@ -458,7 +484,7 @@ def _ensure_raw_bytes(row: dict[str, Any], account: dict[str, Any]) -> bytes:
                 code="folder_rebuilt",
                 status_code=409,
             )
-        raw, _flags = imap.get_raw_message(client, int(row["uid"]))
+        raw, _flags = imap.get_raw_message(client, int(row["uid"]), max_bytes=max_bytes)
     cached = _cache_raw(account["id"], row["id"], raw)
     if cached:
         db.save_raw_path(row["id"], cached)
@@ -480,7 +506,7 @@ def get_attachment(message_id: str, index: int) -> tuple[dict[str, Any], bytes]:
             "附件不存在。", code="attachment_not_found", status_code=404
         )
     meta = attachments[index]
-    raw = _ensure_raw_bytes(row, account)
+    raw = _ensure_raw_bytes(row, account, max_bytes=MAX_BODY_CACHE_BYTES)
     part = str(meta.get("part") or "").strip()
     try:
         data = (
@@ -492,6 +518,8 @@ def get_attachment(message_id: str, index: int) -> tuple[dict[str, Any], bytes]:
         raise MailError(
             "附件不存在。", code="attachment_not_found", status_code=404
         ) from exc
+    except ValueError as exc:
+        raise MailError(str(exc), code="message_parse_limit", status_code=413) from exc
     except Exception as exc:
         raise MailError(
             "无法解析附件内容。", code="attachment_parse_failed", status_code=500
@@ -619,25 +647,14 @@ def get_raw_file(message_id: str) -> tuple[Path | None, bytes | None, str]:
         or "mail"
     )
     filename = f"{subject}.eml"
-    raw_root = RAW_DIR.resolve()
-    raw_path = row.get("raw_path")
-    if raw_path:
-        candidate = Path(str(raw_path))
-        try:
-            resolved = candidate.resolve()
-            if resolved.is_relative_to(raw_root) and resolved.is_file():
-                return resolved, None, filename
-        except OSError:
-            logger.debug("Invalid cached raw_path %s", raw_path, exc_info=True)
+    cached = _cached_raw_path(row)
+    if cached is not None:
+        return cached, None, filename
     raw = _ensure_raw_bytes(row, account)
     fresh = db.get_message(message_id)
-    if fresh and fresh.get("raw_path"):
-        try:
-            resolved = Path(str(fresh["raw_path"])).resolve()
-            if resolved.is_relative_to(raw_root) and resolved.is_file():
-                return resolved, None, filename
-        except OSError:
-            logger.debug("Could not resolve fresh raw_path", exc_info=True)
+    cached = _cached_raw_path(fresh) if fresh else None
+    if cached is not None:
+        return cached, None, filename
     return None, raw, filename
 
 

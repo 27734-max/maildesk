@@ -8,8 +8,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.mail.errors import MailError
+
 PENDING_TTL_SECONDS = 15 * 60
 DONE_TTL_SECONDS = 15 * 60
+MAX_PENDING_REQUESTS = 32
 
 
 def _b64url(data: bytes) -> str:
@@ -82,6 +85,17 @@ def create_pending(
     )
     with _LOCK:
         _cleanup()
+        if len(_PENDING) >= MAX_PENDING_REQUESTS:
+            # Completed results can be discarded before live authorization flows.
+            completed = [key for key, value in _PENDING.items() if value.completed_at]
+            if completed:
+                _PENDING.pop(min(completed, key=lambda key: _PENDING[key].completed_at or 0))
+            else:
+                raise MailError(
+                    "待处理的授权请求过多，请稍后重试。",
+                    code="oauth_capacity_exceeded",
+                    status_code=429,
+                )
         _PENDING[state] = item
     return item
 
@@ -100,6 +114,7 @@ def claim_pending(state: str) -> bool:
     used code and could overwrite a successful result with an error.
     """
     with _LOCK:
+        _cleanup()
         item = _PENDING.get(state)
         if item is None or item.status != "pending":
             return False
@@ -116,8 +131,10 @@ def complete_pending(
 ) -> None:
     with _LOCK:
         item = _PENDING.get(state)
-        if not item:
+        if not item or item.status not in {"pending", "processing"}:
             return
+        item.client_secret = ""
+        item.code_verifier = ""
         item.status = "success" if error is None else "error"
         item.account = account
         item.error = error

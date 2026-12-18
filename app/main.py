@@ -37,6 +37,7 @@ from app.oauth_state import (
     make_pkce_pair,
     pending_public,
 )
+from app.request_limits import RequestSizeLimitMiddleware
 from app.security import EncryptionError
 
 # Ensure Windows registry quirks (mapping .js to text/plain) never break native ES Modules.
@@ -52,7 +53,7 @@ CALLBACK_PATHS = {
 }
 # Inline images are loaded by a sandboxed <iframe>, which cannot send the
 # session header; they use a per-message HMAC in the query string instead.
-INLINE_PATH_RE = re.compile(r"^/api/messages/([^/]+)/inline/(\d+)$")
+INLINE_PATH_RE = re.compile(r"^/api/messages/([^/]+)/inline/(\d{1,10})$")
 # The reader frame is a full HTML document with its own CSP header, so the
 # global CSP and X-Frame-Options must not be applied to it.
 FRAME_DOC_PATH_RE = re.compile(r"^/api/messages/([^/]+)/body$")
@@ -217,20 +218,6 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                     status_code=401,
                 )
 
-        content_length = request.headers.get("content-length")
-        if path == "/api/send" and content_length:
-            try:
-                if int(content_length) > MAX_ATTACHMENT_BYTES + 4 * 1024 * 1024:
-                    return JSONResponse(
-                        {
-                            "detail": "上传内容过大，附件总大小不能超过 20 MB。",
-                            "code": "request_too_large",
-                        },
-                        status_code=413,
-                    )
-            except ValueError:
-                pass
-
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -349,6 +336,7 @@ def create_app(*, testing: bool = False) -> FastAPI:
     app.state.wake_callback = None
     app.state.tray_status_callback = None
     app.state.pending_desktop_actions = []
+    app.add_middleware(RequestSizeLimitMiddleware)
     app.add_middleware(SecurityMiddleware, token=token, testing=testing)
 
     @app.exception_handler(MailError)
@@ -702,6 +690,10 @@ def create_app(*, testing: bool = False) -> FastAPI:
         forward_indices: list[int] = []
         raw_indices = (forward_attachment_indices or "").strip()
         if raw_indices:
+            if raw_indices.count(",") >= MAX_ATTACHMENTS:
+                raise MailError(
+                    f"???? {MAX_ATTACHMENTS} ??", code="too_many_attachments"
+                )
             for part in raw_indices.split(","):
                 token_str = part.strip()
                 if not token_str:

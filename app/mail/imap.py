@@ -31,7 +31,7 @@ FETCH_ITEMS = [
     "FLAGS",
     "INTERNALDATE",
     "RFC822.SIZE",
-    "BODY.PEEK[HEADER]",
+    "BODY.PEEK[HEADER]<0.65536>",
     "BODY.PEEK[TEXT]<0.2500>",
     "BODYSTRUCTURE",
 ]
@@ -560,12 +560,32 @@ def _fetch_item(data: dict[int, dict[Any, Any]]) -> dict[Any, Any]:
     return next(iter(data.values())) if data else {}
 
 
-def _fetch_raw(client: IMAPClient, uid: int) -> tuple[bytes, list[str]]:
+def _check_raw_size(size: int, max_bytes: int | None) -> None:
+    if max_bytes is not None and size > max_bytes:
+        raise MailError(
+            "邮件内容过大，暂时无法在应用内打开。",
+            code="message_too_large",
+            hint="可下载原始 .eml 文件，或使用邮箱网页版查看。",
+            status_code=413,
+        )
+
+
+def _fetch_raw(
+    client: IMAPClient, uid: int, *, max_bytes: int | None = None
+) -> tuple[bytes, list[str]]:
     try:
-        data = client.fetch([uid], ["BODY.PEEK[]", "FLAGS"])
+        if max_bytes is not None:
+            if max_bytes < 1:
+                raise ValueError("max_bytes must be positive")
+            metadata = client.fetch([uid], ["RFC822.SIZE"])
+            size = (metadata.get(uid) or {}).get(b"RFC822.SIZE")
+            if isinstance(size, int):
+                _check_raw_size(size, max_bytes)
+        body_item = "BODY.PEEK[]" if max_bytes is None else f"BODY.PEEK[]<0.{max_bytes + 1}>"
+        data = client.fetch([uid], [body_item, "FLAGS"])
     except (IMAPClientError, imaplib.IMAP4.error, OSError) as exc:
         raise friendly_imap_error(exc, "读取邮件") from exc
-    item = data.get(uid) or _fetch_item(data)
+    item = data.get(uid) or {}
     raw = _find_value(item, b"BODY[]")
     if not isinstance(raw, bytes):
         raw = item.get(b"RFC822")
@@ -576,6 +596,7 @@ def _fetch_raw(client: IMAPClient, uid: int) -> tuple[bytes, list[str]]:
             hint="点击刷新同步文件夹后重试。",
             status_code=404,
         )
+    _check_raw_size(len(raw), max_bytes)
     flags = [_flag_text(flag) for flag in item.get(b"FLAGS", ())]
     return raw, flags
 
@@ -649,8 +670,10 @@ def fetch_messages(
     return results
 
 
-def get_raw_message(client: IMAPClient, uid: int) -> tuple[bytes, list[str]]:
-    return _fetch_raw(client, uid)
+def get_raw_message(
+    client: IMAPClient, uid: int, *, max_bytes: int | None = None
+) -> tuple[bytes, list[str]]:
+    return _fetch_raw(client, uid, max_bytes=max_bytes)
 
 
 def _uid_list(uids: int | Iterable[int]) -> list[int]:

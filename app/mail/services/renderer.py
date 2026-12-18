@@ -12,7 +12,7 @@ from urllib.parse import quote
 from app import db
 from app.config import INLINE_URL_SECRET, current_port
 from app.mail.errors import MailError
-from app.mail.parser import sanitize_email_styles
+from app.mail.parser import sanitize_html
 from app.mail.services.common import _addresses
 
 _EMAIL_FRAME_CSS = """
@@ -214,7 +214,8 @@ def _email_csp(allow_remote: bool, nonce: str) -> str:
         f"script-src 'nonce-{nonce}'; "
         f"font-src data:{remote}; "
         f"media-src data:{remote}; "
-        "base-uri 'none'; form-action 'none'"
+        "base-uri 'none'; form-action 'none'; "
+        "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox"
     )
 
 
@@ -257,7 +258,8 @@ def email_document(
     inline_images = _addresses(row.get("inline_json"))
     body_html = row.get("body_html")
     if body_html:
-        body_html = sanitize_email_styles(body_html, allow_remote=allow_remote)
+        # Revalidate persisted HTML so older caches receive current protections.
+        body_html = sanitize_html(body_html, allow_remote=allow_remote)
         if inline_images:
             body_html = _rewrite_cid(body_html, message_id, inline_images)
     else:
